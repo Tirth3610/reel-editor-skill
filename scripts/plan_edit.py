@@ -148,19 +148,67 @@ def compute_color_grade(
     }
 
 
+def parse_user_prompt(prompt: str) -> dict[str, Any]:
+    """Extract concrete color, pacing, and template overrides from a user's editing prompt."""
+    p = (prompt or "").lower()
+    effects: list[str] = []
+    cfg: dict[str, Any] = {
+        "warmth_offset": 0.0,
+        "brightness_offset": 0.0,
+        "saturation_mult": 1.0,
+        "force_transition": None,
+        "replace_all_slots": False,
+        "effects": effects,
+    }
+    if any(k in p for k in ("warm", "golden", "sunset")):
+        cfg["warmth_offset"] += 0.08
+        effects.append("warm_tone")
+    if any(k in p for k in ("cool", "blue", "icy")):
+        cfg["warmth_offset"] -= 0.08
+        effects.append("cool_tone")
+    if any(k in p for k in ("bright", "airy")):
+        cfg["brightness_offset"] += 0.06
+        effects.append("bright_boost")
+    if any(k in p for k in ("dark", "moody")):
+        cfg["brightness_offset"] -= 0.06
+        effects.append("moody_contrast")
+    if any(k in p for k in ("vibrant", "pop", "colorful")):
+        cfg["saturation_mult"] *= 1.15
+        effects.append("vibrant_saturation")
+    if any(k in p for k in ("vintage", "retro", "film")):
+        cfg["saturation_mult"] *= 0.88
+        cfg["warmth_offset"] += 0.04
+        effects.append("vintage_film")
+    if any(k in p for k in ("black and white", "monochrome", "b&w")):
+        cfg["saturation_mult"] = 0.0
+        effects.append("monochrome")
+    if any(k in p for k in ("smooth", "crossfade", "dreamy")):
+        cfg["force_transition"] = "smooth_crossfade"
+        effects.append("smooth_crossfade")
+    elif any(k in p for k in ("flash", "hype", "party")):
+        cfg["force_transition"] = "flash_cut"
+        effects.append("flash_cut")
+    if any(k in p for k in ("no template", "only my photos", "replace all")):
+        cfg["replace_all_slots"] = True
+        effects.append("replace_all_slots")
+    return cfg
+
+
 def build_plan(
     blueprint: dict[str, Any],
     inventory: dict[str, Any],
     pro_mode: bool,
+    prompt_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     items = inventory["items"]
     used_counts: dict[str, int] = {}
     ref_mood = blueprint["color_mood"]
     safe_margins = blueprint["safe_margins"]
+    pcfg = prompt_cfg or {}
     slots: list[dict[str, Any]] = []
 
     for seg in blueprint["segments"]:
-        if seg["role"] == "TEMPLATE_KEEP" and seg.get("template_clip"):
+        if seg["role"] == "TEMPLATE_KEEP" and seg.get("template_clip") and not pcfg.get("replace_all_slots"):
             slots.append(
                 {
                     "index": seg["index"],
@@ -196,6 +244,16 @@ def build_plan(
 
         framing = compute_safe_framing(best_item, safe_margins)
         color_grade = compute_color_grade(best_item["visuals"], ref_mood, pro_mode=pro_mode)
+        if pcfg:
+            color_grade["brightness_delta"] = round(
+                max(-0.25, min(0.25, color_grade["brightness_delta"] + float(pcfg.get("brightness_offset", 0.0)))), 3
+            )
+            color_grade["warmth_shift"] = round(
+                max(-0.20, min(0.20, color_grade["warmth_shift"] + float(pcfg.get("warmth_offset", 0.0)))), 3
+            )
+            color_grade["saturation_mult"] = round(
+                max(0.0, min(1.5, color_grade["saturation_mult"] * float(pcfg.get("saturation_mult", 1.0)))), 3
+            )
 
         source_start = 0.0
         if best_item["type"] == "video":
@@ -209,6 +267,8 @@ def build_plan(
                 motion = "ken_burns_beat_zoom"
             if transition_in == "hard_cut" and seg["duration_s"] >= 2.2 and seg["index"] > 1:
                 transition_in = "smooth_crossfade"
+        if pcfg.get("force_transition") and seg["index"] > 1:
+            transition_in = pcfg["force_transition"]
 
         slots.append(
             {
@@ -240,6 +300,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Create beat-synced exact & aesthetic_pro edit plans")
     parser.add_argument("--blueprint", default="work/reference_blueprint.json", help="Reference blueprint JSON")
     parser.add_argument("--inventory", default="work/media_inventory.json", help="User media inventory JSON")
+    parser.add_argument("--prompt", default="", help="Optional user editing style prompt")
     parser.add_argument("--out", default="work/edit_plan.json", help="Output edit plan JSON")
     args = parser.parse_args()
 
@@ -249,11 +310,14 @@ def main() -> None:
     if not inventory.get("items"):
         raise RuntimeError("media_inventory.json has no items.")
 
+    prompt_cfg = parse_user_prompt(args.prompt)
     plan = {
         "reference_video": blueprint["reference_video"],
         "total_duration_s": blueprint["stream"]["duration_s"],
-        "exact_plan": build_plan(blueprint, inventory, pro_mode=False),
-        "aesthetic_pro_plan": build_plan(blueprint, inventory, pro_mode=True),
+        "user_prompt": args.prompt,
+        "prompt_effects": prompt_cfg["effects"],
+        "exact_plan": build_plan(blueprint, inventory, pro_mode=False, prompt_cfg=prompt_cfg),
+        "aesthetic_pro_plan": build_plan(blueprint, inventory, pro_mode=True, prompt_cfg=prompt_cfg),
     }
 
     out_path = Path(args.out).resolve()

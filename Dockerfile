@@ -11,7 +11,9 @@ WORKDIR /app
 
 COPY requirements.txt ./
 COPY server/requirements-server.txt ./server/
-RUN pip install --no-cache-dir -r requirements.txt -r server/requirements-server.txt
+RUN pip install --no-cache-dir -r requirements.txt -r server/requirements-server.txt \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
 
 COPY SKILL.md README.md ./
 COPY scripts/ ./scripts/

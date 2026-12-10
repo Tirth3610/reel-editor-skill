@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -37,6 +37,7 @@ MAX_RENDER_CONCURRENCY = int(os.getenv("MAX_RENDER_CONCURRENCY", "2"))
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
 ALLOWED_DOWNLOADS = {"reel-exact.mp4", "reel-aesthetic-pro.mp4", "comparison_strip.jpg"}
 
 RENDER_SEMAPHORE = asyncio.Semaphore(MAX_RENDER_CONCURRENCY)
@@ -87,6 +88,15 @@ def _find_reference_video(sdir: Path) -> Path:
     raise FileNotFoundError("No reference video uploaded yet. Upload one via the session upload URL.")
 
 
+def _find_custom_audio(sdir: Path) -> Path | None:
+    aud_dir = sdir / "input" / "audio"
+    if aud_dir.exists():
+        for p in sorted(aud_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+                return p
+    return None
+
+
 # ---------------- MCP Server ----------------
 
 mcp = MCPServer("reel-editor")
@@ -100,29 +110,36 @@ def create_session() -> dict[str, str]:
     sdir = _session_dir(sid)
     (sdir / "input" / "reference").mkdir(parents=True, exist_ok=True)
     (sdir / "input" / "media").mkdir(parents=True, exist_ok=True)
+    (sdir / "input" / "audio").mkdir(parents=True, exist_ok=True)
     (sdir / "work").mkdir(parents=True, exist_ok=True)
     (sdir / "output").mkdir(parents=True, exist_ok=True)
     return {
         "session_id": sid,
         "upload_url": f"{PUBLIC_BASE_URL}/u/{sid}",
         "status_url": f"{PUBLIC_BASE_URL}/u/{sid}",
-        "instruction": "Open upload_url on phone or browser, upload 1 reference reel + your photos/videos, then continue.",
+        "instruction": "Open upload_url on phone or browser, upload 1 reference reel + your photos/videos (+ optional custom audio & style notes), then continue.",
     }
 
 
 @mcp.tool()
 def get_session_files(session_id: str) -> dict[str, Any]:
-    """List uploaded reference reel and user media files for a session."""
+    """List uploaded reference reel, custom audio, user media files, and prompt notes for a session."""
     sdir = _session_dir(session_id)
     if not sdir.exists():
         raise FileNotFoundError(f"Session not found: {session_id}")
     refs = [p.name for p in sorted((sdir / "input" / "reference").iterdir()) if p.is_file()]
     media = [p.name for p in sorted((sdir / "input" / "media").iterdir()) if p.is_file()]
+    audio_dir = sdir / "input" / "audio"
+    audios = [p.name for p in sorted(audio_dir.iterdir()) if p.is_file()] if audio_dir.exists() else []
+    prompt_file = sdir / "input" / "prompt.txt"
+    prompt_txt = prompt_file.read_text(encoding="utf-8").strip() if prompt_file.exists() else ""
     outputs = [p.name for p in sorted((sdir / "output").iterdir()) if p.is_file()]
     return {
         "session_id": session_id,
         "reference_files": refs,
+        "audio_files": audios,
         "media_files": media,
+        "user_prompt": prompt_txt,
         "output_files": outputs,
         "upload_url": f"{PUBLIC_BASE_URL}/u/{session_id}",
     }
@@ -134,10 +151,14 @@ async def analyze_reference(session_id: str) -> dict[str, Any]:
     try:
         sdir = _session_dir(session_id)
         ref_video = _find_reference_video(sdir)
+        custom_audio = _find_custom_audio(sdir)
         bp_path = sdir / "work" / "reference_blueprint.json"
+        cmd_args = ["--video", str(ref_video), "--out", str(bp_path)]
+        if custom_audio:
+            cmd_args.extend(["--audio", str(custom_audio)])
         out = await _run_script(
             "analyze_reference.py",
-            ["--video", str(ref_video), "--out", str(bp_path)],
+            cmd_args,
             cwd=REPO_ROOT,
         )
         bp = json.loads(bp_path.read_text(encoding="utf-8"))
@@ -202,32 +223,41 @@ async def analyze_media(session_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-async def plan_edit(session_id: str) -> dict[str, Any]:
-    """Create both exact_plan and aesthetic_pro_plan mapping user media into the reference slots."""
-    sdir = _session_dir(session_id)
-    bp_path = sdir / "work" / "reference_blueprint.json"
-    inv_path = sdir / "work" / "media_inventory.json"
-    plan_path = sdir / "work" / "edit_plan.json"
-    out = await _run_script(
-        "plan_edit.py",
-        ["--blueprint", str(bp_path), "--inventory", str(inv_path), "--out", str(plan_path)],
-        cwd=REPO_ROOT,
-    )
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    return {
-        "log": out,
-        "total_duration_s": plan["total_duration_s"],
-        "slots": [
-            {
-                "index": s["index"],
-                "role": s["role"],
-                "source_file": Path(s["source_path"]).name,
-                "framing_mode": s["framing"]["mode"],
-                "transition_in": s["transition_in"],
-            }
-            for s in plan["exact_plan"]["slots"]
-        ],
-    }
+async def plan_edit(session_id: str, user_prompt: str = "") -> dict[str, Any]:
+    """Create both exact_plan and aesthetic_pro_plan mapping user media into reference slots, honoring user_prompt."""
+    try:
+        sdir = _session_dir(session_id)
+        bp_path = sdir / "work" / "reference_blueprint.json"
+        inv_path = sdir / "work" / "media_inventory.json"
+        plan_path = sdir / "work" / "edit_plan.json"
+        prompt_file = sdir / "input" / "prompt.txt"
+        saved_prompt = prompt_file.read_text(encoding="utf-8").strip() if prompt_file.exists() else ""
+        effective_prompt = user_prompt.strip() or saved_prompt
+        cmd_args = ["--blueprint", str(bp_path), "--inventory", str(inv_path), "--out", str(plan_path)]
+        if effective_prompt:
+            cmd_args.extend(["--prompt", effective_prompt])
+        out = await _run_script("plan_edit.py", cmd_args, cwd=REPO_ROOT)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "log": out,
+            "total_duration_s": plan["total_duration_s"],
+            "user_prompt": plan.get("user_prompt", ""),
+            "prompt_effects": plan.get("prompt_effects", []),
+            "slots": [
+                {
+                    "index": s["index"],
+                    "role": s["role"],
+                    "source_file": Path(s["source_path"]).name,
+                    "framing_mode": s["framing"]["mode"],
+                    "transition_in": s["transition_in"],
+                }
+                for s in plan["exact_plan"]["slots"]
+            ],
+        }
+    except Exception as exc:
+        print(f"[plan_edit] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
@@ -423,8 +453,12 @@ def mobile_upload_page(session_id: str) -> str:
     <form id="f">
       <label>1. Reference Reel (.mp4 / .mov)</label>
       <input type="file" name="reference" accept="video/*"/>
-      <label>2. Your Photos &amp; Videos (multiple)</label>
+      <label>2. Custom Audio Track — optional (.mp3 / .m4a / .wav)</label>
+      <input type="file" name="audio" accept="audio/*"/>
+      <label>3. Your Photos &amp; Videos (multiple)</label>
       <input type="file" name="media" accept="image/*,video/*" multiple/>
+      <label>4. Editing Style Notes — optional (e.g. "warm golden mood, smooth crossfade")</label>
+      <input type="text" name="prompt" placeholder="Optional mood, pacing, or transition instructions" style="width:100%;padding:10px;background:#0f1219;border:1px solid #3a4256;border-radius:10px;color:#d8deea;box-sizing:border-box;"/>
       <button class="btn" type="submit">Upload to Session</button>
     </form>
     <div id="msg"></div>
@@ -448,7 +482,9 @@ def mobile_upload_page(session_id: str) -> str:
 async def upload_session_files(
     session_id: str,
     reference: UploadFile | None = File(default=None),
+    audio: UploadFile | None = File(default=None),
     media: list[UploadFile] = File(default=[]),
+    prompt: str = Form(default=""),
 ) -> dict[str, Any]:
     sdir = _session_dir(session_id)
     if not sdir.exists():
@@ -464,6 +500,17 @@ async def upload_session_files(
             shutil.copyfileobj(reference.file, out)
         saved_ref = dest.name
 
+    saved_audio = None
+    if audio and audio.filename:
+        ext = Path(audio.filename).suffix.lower()
+        if ext not in AUDIO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported audio extension: {ext}")
+        (sdir / "input" / "audio").mkdir(parents=True, exist_ok=True)
+        dest = sdir / "input" / "audio" / f"custom_audio{ext}"
+        with dest.open("wb") as out:
+            shutil.copyfileobj(audio.file, out)
+        saved_audio = dest.name
+
     saved_media: list[str] = []
     for item in media:
         if not item.filename:
@@ -477,7 +524,16 @@ async def upload_session_files(
             shutil.copyfileobj(item.file, out)
         saved_media.append(clean_name)
 
-    return {"session_id": session_id, "reference": saved_ref, "media_uploaded": saved_media}
+    if prompt.strip():
+        (sdir / "input" / "prompt.txt").write_text(prompt.strip(), encoding="utf-8")
+
+    return {
+        "session_id": session_id,
+        "reference": saved_ref,
+        "audio": saved_audio,
+        "media_uploaded": saved_media,
+        "prompt_saved": bool(prompt.strip()),
+    }
 
 
 @app.get("/download/{session_id}/{filename}")

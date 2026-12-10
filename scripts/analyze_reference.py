@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -384,6 +385,7 @@ def detect_captions_and_style(video_path: Path, segments: list[dict[str, Any]]) 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze a reference reel into reference_blueprint.json")
     parser.add_argument("--video", required=True, help="Path to reference reel (.mp4/.mov)")
+    parser.add_argument("--audio", default="", help="Optional custom audio file (.mp3/.m4a/.wav) overriding reference audio")
     parser.add_argument("--out", default="work/reference_blueprint.json", help="Output blueprint JSON path")
     args = parser.parse_args()
 
@@ -391,6 +393,10 @@ def main() -> None:
     video_path = Path(args.video).resolve()
     if not video_path.exists():
         raise FileNotFoundError(f"Reference video not found: {video_path}")
+
+    custom_audio = Path(args.audio).resolve() if args.audio else None
+    if custom_audio and not custom_audio.exists():
+        raise FileNotFoundError(f"Custom audio not found: {custom_audio}")
 
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,8 +408,10 @@ def main() -> None:
 
     stream_info = probe_video(ffprobe_bin, video_path)
     cuts = detect_cuts(video_path, stream_info["duration_s"])
-    audio_info = detect_audio_beats(ffmpeg_bin, video_path, stream_info["has_audio"])
-    audio_file = extract_reference_audio(ffmpeg_bin, video_path, stream_info["has_audio"], out_path.parent / "audio.m4a")
+    audio_src = custom_audio if custom_audio else video_path
+    use_audio = True if custom_audio else stream_info["has_audio"]
+    audio_info = detect_audio_beats(ffmpeg_bin, audio_src, use_audio)
+    audio_file = extract_reference_audio(ffmpeg_bin, audio_src, use_audio, out_path.parent / "audio.m4a")
     template_clips_dir = out_path.parent / "template_clips"
 
     cap = cv2.VideoCapture(str(video_path))
