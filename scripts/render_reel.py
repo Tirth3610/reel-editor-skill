@@ -161,12 +161,18 @@ def render_slot(
                 "-an",
                 "-c:v",
                 "libx264",
+                "-profile:v",
+                "high",
+                "-level",
+                "4.0",
                 "-preset",
                 "veryfast",
                 "-crf",
                 "17",
                 "-pix_fmt",
                 "yuv420p",
+                "-video_track_timescale",
+                "90000",
                 str(out_mp4),
             ],
             check=True,
@@ -200,8 +206,6 @@ def render_slot(
         frames_n = max(5, int(round(dur * fps)))
         zoom_step = 0.0018 if slot.get("motion") == "ken_burns_beat_zoom" else 0.0010
         max_zoom = 1.08 if slot.get("motion") == "ken_burns_beat_zoom" else 1.04
-        # Upscale 1.5x before zoompan to prevent subpixel jitter while keeping RAM low
-        post_filters.append(f"scale={int(TARGET_W * 1.5)}:{int(TARGET_H * 1.5)}:flags=lanczos")
         post_filters.append(
             f"zoompan=z='min(zoom+{zoom_step:.4f},{max_zoom:.2f})':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
@@ -240,12 +244,18 @@ def render_slot(
             "-an",
             "-c:v",
             "libx264",
+            "-profile:v",
+            "high",
+            "-level",
+            "4.0",
             "-preset",
             "veryfast",
             "-crf",
             "17",
             "-pix_fmt",
             "yuv420p",
+            "-video_track_timescale",
+            "90000",
             str(out_mp4),
         ]
     )
@@ -283,16 +293,8 @@ def render_variant(
                 "0",
                 "-i",
                 str(concat_list),
-                "-threads",
-                "2",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "17",
-                "-pix_fmt",
-                "yuv420p",
+                "copy",
                 str(merged_video),
             ],
             check=True,
@@ -327,21 +329,27 @@ def render_variant(
                 "+bitexact",
                 "-flags:a",
                 "+bitexact",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-threads",
-                "2",
-                "-crf",
-                "17",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                str(out_video),
             ]
         )
+        if ass_file:
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-threads",
+                    "2",
+                    "-crf",
+                    "17",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+            )
+        else:
+            cmd.extend(["-c:v", "copy"])
+
+        cmd.extend(["-movflags", "+faststart", str(out_video)])
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     return out_video
