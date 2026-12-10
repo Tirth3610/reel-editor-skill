@@ -11,6 +11,8 @@ Exposes:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import shutil
@@ -21,11 +23,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import cv2
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ImageContent, TextContent
+from PIL import Image, ImageOps
 from starlette.middleware.base import BaseHTTPMiddleware
+
+try:
+    import pillow_heif  # type: ignore
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -97,6 +109,56 @@ def _find_custom_audio(sdir: Path) -> Path | None:
     return None
 
 
+def _image_to_mcp_thumb(img_path: Path, max_dim: int = 384) -> ImageContent | None:
+    try:
+        with Image.open(img_path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((max_dim, max_dim))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=75)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return ImageContent(type="image", data=b64, mime_type="image/jpeg")
+    except Exception:
+        return None
+
+
+def _video_to_mcp_thumb(video_path: Path, t_s: float = 0.5, max_dim: int = 384) -> ImageContent | None:
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t_s) * 1000.0)
+        ok, frame = cap.read()
+        cap.release()
+        if not ok or frame is None:
+            return None
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        im = Image.fromarray(rgb)
+        im.thumbnail((max_dim, max_dim))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=75)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return ImageContent(type="image", data=b64, mime_type="image/jpeg")
+    except Exception:
+        return None
+
+
+def _save_job(sdir: Path, job: dict[str, Any]) -> None:
+    JOBS[job["job_id"]] = job
+    job_file = sdir / "work" / f"job_{job['job_id']}.json"
+    job_file.parent.mkdir(parents=True, exist_ok=True)
+    job_file.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+
+def _load_job(job_id: str) -> dict[str, Any] | None:
+    if job_id in JOBS:
+        return JOBS[job_id]
+    if DATA_DIR.exists():
+        for p in DATA_DIR.glob(f"*/work/job_{job_id}.json"):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            JOBS[job_id] = data
+            return data
+    return None
+
+
 # ---------------- MCP Server ----------------
 
 mcp = MCPServer("reel-editor")
@@ -146,8 +208,8 @@ def get_session_files(session_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-async def analyze_reference(session_id: str) -> dict[str, Any]:
-    """Analyze the uploaded reference reel into a CapCut-style blueprint, audio, and TEMPLATE_KEEP clips."""
+async def analyze_reference(session_id: str) -> list[TextContent | ImageContent]:
+    """Analyze the uploaded reference reel into a CapCut-style blueprint and return keyframe thumbnails for visual inspection."""
     try:
         sdir = _session_dir(session_id)
         ref_video = _find_reference_video(sdir)
@@ -156,13 +218,9 @@ async def analyze_reference(session_id: str) -> dict[str, Any]:
         cmd_args = ["--video", str(ref_video), "--out", str(bp_path)]
         if custom_audio:
             cmd_args.extend(["--audio", str(custom_audio)])
-        out = await _run_script(
-            "analyze_reference.py",
-            cmd_args,
-            cwd=REPO_ROOT,
-        )
+        out = await _run_script("analyze_reference.py", cmd_args, cwd=REPO_ROOT)
         bp = json.loads(bp_path.read_text(encoding="utf-8"))
-        return {
+        summary = {
             "ok": True,
             "log": out,
             "duration_s": bp["stream"]["duration_s"],
@@ -181,14 +239,22 @@ async def analyze_reference(session_id: str) -> dict[str, Any]:
                 for s in bp["segments"]
             ],
         }
+        content: list[TextContent | ImageContent] = [TextContent(type="text", text=json.dumps(summary))]
+        for seg in bp["segments"]:
+            kf = Path(seg.get("keyframe", ""))
+            if kf.exists():
+                thumb = _image_to_mcp_thumb(kf, max_dim=280)
+                if thumb:
+                    content.append(thumb)
+        return content
     except Exception as exc:
         print(f"[analyze_reference] ERROR: {exc}", file=sys.stderr, flush=True)
-        return {"ok": False, "error": str(exc)}
+        return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
 
 @mcp.tool()
-async def analyze_media(session_id: str) -> dict[str, Any]:
-    """Analyze uploaded user photos and videos for sharpness, motion, and face/body-safe bounding boxes."""
+async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
+    """Analyze uploaded user photos and videos and return thumbnails so you can visually pick the best shot per slot."""
     try:
         sdir = _session_dir(session_id)
         media_dir = sdir / "input" / "media"
@@ -199,7 +265,7 @@ async def analyze_media(session_id: str) -> dict[str, Any]:
             cwd=REPO_ROOT,
         )
         inv = json.loads(inv_path.read_text(encoding="utf-8"))
-        return {
+        summary = {
             "ok": True,
             "log": out,
             "total_items": inv["total_items"],
@@ -217,9 +283,20 @@ async def analyze_media(session_id: str) -> dict[str, Any]:
                 for it in inv["items"]
             ],
         }
+        content: list[TextContent | ImageContent] = [TextContent(type="text", text=json.dumps(summary))]
+        for it in inv["items"]:
+            p = Path(it["path"])
+            thumb = (
+                _image_to_mcp_thumb(p, max_dim=280)
+                if it["type"] == "image"
+                else _video_to_mcp_thumb(p, float(it.get("best_start_s", 0.5)), max_dim=280)
+            )
+            if thumb:
+                content.append(thumb)
+        return content
     except Exception as exc:
         print(f"[analyze_media] ERROR: {exc}", file=sys.stderr, flush=True)
-        return {"ok": False, "error": str(exc)}
+        return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
 
 @mcp.tool()
@@ -269,31 +346,37 @@ def patch_plan(
     media_filename: str | None = None,
 ) -> dict[str, Any]:
     """Adjust a specific slot's brightness or swap its assigned user media file before re-rendering."""
-    sdir = _session_dir(session_id)
-    plan_path = sdir / "work" / "edit_plan.json"
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    keys = ["exact_plan", "aesthetic_pro_plan"] if variant == "both" else [f"{variant}_plan"]
-    updated = 0
-    for k in keys:
-        for slot in plan[k]["slots"]:
-            if int(slot["index"]) != int(slot_index):
-                continue
-            if brightness_delta is not None:
-                slot["color_grade"]["brightness_delta"] = round(max(-0.25, min(0.25, float(brightness_delta))), 3)
-                updated += 1
-            if media_filename:
-                cand = (sdir / "input" / "media" / Path(media_filename).name).resolve()
-                if not cand.exists():
-                    raise FileNotFoundError(f"Media file not found in session: {media_filename}")
-                slot["source_path"] = str(cand)
-                slot["source_type"] = "video" if cand.suffix.lower() in VIDEO_EXTS else "image"
-                updated += 1
-    plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
-    return {"session_id": session_id, "slot_index": slot_index, "updated_fields": updated}
+    try:
+        sdir = _session_dir(session_id)
+        plan_path = sdir / "work" / "edit_plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        keys = ["exact_plan", "aesthetic_pro_plan"] if variant == "both" else [f"{variant}_plan"]
+        updated = 0
+        for k in keys:
+            for slot in plan[k]["slots"]:
+                if int(slot["index"]) != int(slot_index):
+                    continue
+                if brightness_delta is not None:
+                    slot["color_grade"]["brightness_delta"] = round(max(-0.25, min(0.25, float(brightness_delta))), 3)
+                    updated += 1
+                if media_filename:
+                    cand = (sdir / "input" / "media" / Path(media_filename).name).resolve()
+                    if not cand.exists():
+                        raise FileNotFoundError(f"Media file not found in session: {media_filename}")
+                    slot["source_path"] = str(cand)
+                    slot["source_type"] = "video" if cand.suffix.lower() in VIDEO_EXTS else "image"
+                    updated += 1
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return {"ok": True, "session_id": session_id, "slot_index": slot_index, "updated_fields": updated}
+    except Exception as exc:
+        print(f"[patch_plan] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
 
 
 async def _render_worker(job_id: str, sdir: Path, variant: str) -> None:
-    JOBS[job_id]["status"] = "running"
+    job = _load_job(job_id) or {"job_id": job_id, "session_id": sdir.name, "downloads": {}}
+    job["status"] = "running"
+    _save_job(sdir, job)
     try:
         async with RENDER_SEMAPHORE:
             out = await _run_script(
@@ -313,66 +396,84 @@ async def _render_worker(job_id: str, sdir: Path, variant: str) -> None:
         for fname in ("reel-exact.mp4", "reel-aesthetic-pro.mp4"):
             if (sdir / "output" / fname).exists():
                 downloads[fname] = f"{PUBLIC_BASE_URL}/download/{sid}/{fname}"
-        JOBS[job_id]["status"] = "done"
-        JOBS[job_id]["log"] = out
-        JOBS[job_id]["downloads"] = downloads
+        job["status"] = "done"
+        job["log"] = out
+        job["downloads"] = downloads
+        _save_job(sdir, job)
     except Exception as exc:
-        JOBS[job_id]["status"] = "error"
-        JOBS[job_id]["error"] = str(exc)
+        print(f"[_render_worker] ERROR: {exc}", file=sys.stderr, flush=True)
+        job["status"] = "error"
+        job["error"] = str(exc)
+        _save_job(sdir, job)
 
 
 @mcp.tool()
 async def start_render(session_id: str, variant: str = "both") -> dict[str, Any]:
     """Start background rendering of reel-exact.mp4 and/or reel-aesthetic-pro.mp4 (returns job_id)."""
-    if variant not in ("both", "exact", "aesthetic_pro"):
-        raise ValueError("variant must be one of: both, exact, aesthetic_pro")
-    sdir = _session_dir(session_id)
-    if not (sdir / "work" / "edit_plan.json").exists():
-        raise FileNotFoundError("edit_plan.json not found; run plan_edit first.")
-    job_id = uuid.uuid4().hex[:10]
-    JOBS[job_id] = {"job_id": job_id, "session_id": session_id, "status": "queued", "downloads": {}}
-    asyncio.create_task(_render_worker(job_id, sdir, variant))
-    return {"job_id": job_id, "session_id": session_id, "status": "queued"}
+    try:
+        if variant not in ("both", "exact", "aesthetic_pro"):
+            raise ValueError("variant must be one of: both, exact, aesthetic_pro")
+        sdir = _session_dir(session_id)
+        if not (sdir / "work" / "edit_plan.json").exists():
+            raise FileNotFoundError("edit_plan.json not found; run plan_edit first.")
+        job_id = uuid.uuid4().hex[:10]
+        job = {"ok": True, "job_id": job_id, "session_id": session_id, "status": "queued", "downloads": {}}
+        _save_job(sdir, job)
+        asyncio.create_task(_render_worker(job_id, sdir, variant))
+        return {"ok": True, "job_id": job_id, "session_id": session_id, "status": "queued"}
+    except Exception as exc:
+        print(f"[start_render] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
 def get_job_status(job_id: str) -> dict[str, Any]:
     """Poll render job status and retrieve clean MP4 download links once done."""
-    if job_id not in JOBS:
-        raise FileNotFoundError(f"Unknown job_id: {job_id}")
-    return JOBS[job_id]
+    job = _load_job(job_id)
+    if not job:
+        return {"ok": False, "status": "unknown", "error": f"Job {job_id} not found (server may have restarted)."}
+    return job
 
 
 @mcp.tool()
-async def compare_reels(session_id: str, candidate: str = "exact") -> dict[str, Any]:
-    """Compare rendered reel side-by-side against reference reel and generate comparison_strip.jpg."""
-    sdir = _session_dir(session_id)
-    ref_video = _find_reference_video(sdir)
-    cand_name = "reel-exact.mp4" if candidate == "exact" else "reel-aesthetic-pro.mp4"
-    cand_path = sdir / "output" / cand_name
-    if not cand_path.exists():
-        raise FileNotFoundError(f"Rendered reel not found: {cand_name}")
-    report_path = sdir / "work" / "critique_report.json"
-    strip_path = sdir / "output" / "comparison_strip.jpg"
-    await _run_script(
-        "compare_reels.py",
-        [
-            "--reference",
-            str(ref_video),
-            "--candidate",
-            str(cand_path),
-            "--blueprint",
-            str(sdir / "work" / "reference_blueprint.json"),
-            "--out-report",
-            str(report_path),
-            "--out-strip",
-            str(strip_path),
-        ],
-        cwd=REPO_ROOT,
-    )
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    report["comparison_strip_url"] = f"{PUBLIC_BASE_URL}/download/{session_id}/comparison_strip.jpg"
-    return report
+async def compare_reels(session_id: str, candidate: str = "exact") -> list[TextContent | ImageContent]:
+    """Compare rendered reel side-by-side against reference reel and return comparison_strip.jpg for visual review."""
+    try:
+        sdir = _session_dir(session_id)
+        ref_video = _find_reference_video(sdir)
+        cand_name = "reel-exact.mp4" if candidate == "exact" else "reel-aesthetic-pro.mp4"
+        cand_path = sdir / "output" / cand_name
+        if not cand_path.exists():
+            raise FileNotFoundError(f"Rendered reel not found: {cand_name}")
+        report_path = sdir / "work" / "critique_report.json"
+        strip_path = sdir / "output" / "comparison_strip.jpg"
+        await _run_script(
+            "compare_reels.py",
+            [
+                "--reference",
+                str(ref_video),
+                "--candidate",
+                str(cand_path),
+                "--blueprint",
+                str(sdir / "work" / "reference_blueprint.json"),
+                "--out-report",
+                str(report_path),
+                "--out-strip",
+                str(strip_path),
+            ],
+            cwd=REPO_ROOT,
+        )
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["ok"] = True
+        report["comparison_strip_url"] = f"{PUBLIC_BASE_URL}/download/{session_id}/comparison_strip.jpg"
+        content: list[TextContent | ImageContent] = [TextContent(type="text", text=json.dumps(report))]
+        thumb = _image_to_mcp_thumb(strip_path, max_dim=900)
+        if thumb:
+            content.append(thumb)
+        return content
+    except Exception as exc:
+        print(f"[compare_reels] ERROR: {exc}", file=sys.stderr, flush=True)
+        return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
 
 # ---------------- FastAPI + Auth + Mobile Upload UI ----------------

@@ -156,11 +156,13 @@ def render_slot(
                 str(src_path),
                 "-vf",
                 vf,
+                "-threads",
+                "2",
                 "-an",
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
                 "17",
                 "-pix_fmt",
@@ -198,8 +200,8 @@ def render_slot(
         frames_n = max(5, int(round(dur * fps)))
         zoom_step = 0.0018 if slot.get("motion") == "ken_burns_beat_zoom" else 0.0010
         max_zoom = 1.08 if slot.get("motion") == "ken_burns_beat_zoom" else 1.04
-        # Upscale 2x before zoompan to prevent subpixel jitter
-        post_filters.append(f"scale={TARGET_W * 2}:{TARGET_H * 2}:flags=lanczos")
+        # Upscale 1.5x before zoompan to prevent subpixel jitter while keeping RAM low
+        post_filters.append(f"scale={int(TARGET_W * 1.5)}:{int(TARGET_H * 1.5)}:flags=lanczos")
         post_filters.append(
             f"zoompan=z='min(zoom+{zoom_step:.4f},{max_zoom:.2f})':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
@@ -233,11 +235,13 @@ def render_slot(
             full_graph,
             "-map",
             "[vout]",
+            "-threads",
+            "2",
             "-an",
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "veryfast",
             "-crf",
             "17",
             "-pix_fmt",
@@ -279,10 +283,12 @@ def render_variant(
                 "0",
                 "-i",
                 str(concat_list),
+                "-threads",
+                "2",
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
                 "17",
                 "-pix_fmt",
@@ -324,7 +330,9 @@ def render_variant(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "medium",
+                "fast",
+                "-threads",
+                "2",
                 "-crf",
                 "17",
                 "-pix_fmt",
