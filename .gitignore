@@ -1,0 +1,10 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+work/
+output/
+*.mp4
+*.mov
+*.jpg
+*.png
