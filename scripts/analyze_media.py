@@ -20,7 +20,14 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+try:
+    import pillow_heif  # type: ignore
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 
 
@@ -35,11 +42,15 @@ def find_media_bin(name: str, skill_root: Path) -> str:
     raise FileNotFoundError(f"Required binary '{name}' not found.")
 
 
-def load_image_bgr_exif(path: Path) -> np.ndarray:
+def load_image_bgr_exif(path: Path) -> tuple[np.ndarray, int, int]:
+    """Load EXIF-oriented image; return (downscaled BGR for low-RAM analysis, orig_w, orig_h)."""
     with Image.open(path) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
+        orig_w, orig_h = img.size
+        if max(orig_w, orig_h) > 1280:
+            img.thumbnail((1280, 1280))
         rgb = np.array(img)
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), orig_w, orig_h
 
 
 def detect_faces_bgr(
@@ -145,9 +156,11 @@ def analyze_image(
     frontal: cv2.CascadeClassifier,
     profile: cv2.CascadeClassifier,
 ) -> dict[str, Any]:
-    bgr = load_image_bgr_exif(path)
-    h, w = bgr.shape[:2]
-    faces = detect_faces_bgr(bgr, frontal, profile)
+    bgr, w, h = load_image_bgr_exif(path)
+    ah, aw = bgr.shape[:2]
+    faces_small = detect_faces_bgr(bgr, frontal, profile)
+    sx, sy = w / max(1, aw), h / max(1, ah)
+    faces = [(int(x * sx), int(y * sy), int(bw * sx), int(bh * sy)) for (x, y, bw, bh) in faces_small]
     safe_box = compute_safe_subject_box(w, h, faces)
     metrics = frame_metrics(bgr)
 

@@ -36,7 +36,7 @@ SESSION_TTL_HOURS = float(os.getenv("SESSION_TTL_HOURS", "24"))
 MAX_RENDER_CONCURRENCY = int(os.getenv("MAX_RENDER_CONCURRENCY", "2"))
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
 ALLOWED_DOWNLOADS = {"reel-exact.mp4", "reel-aesthetic-pro.mp4", "comparison_strip.jpg"}
 
 RENDER_SEMAPHORE = asyncio.Semaphore(MAX_RENDER_CONCURRENCY)
@@ -131,64 +131,74 @@ def get_session_files(session_id: str) -> dict[str, Any]:
 @mcp.tool()
 async def analyze_reference(session_id: str) -> dict[str, Any]:
     """Analyze the uploaded reference reel into a CapCut-style blueprint, audio, and TEMPLATE_KEEP clips."""
-    sdir = _session_dir(session_id)
-    ref_video = _find_reference_video(sdir)
-    bp_path = sdir / "work" / "reference_blueprint.json"
-    out = await _run_script(
-        "analyze_reference.py",
-        ["--video", str(ref_video), "--out", str(bp_path)],
-        cwd=REPO_ROOT,
-    )
-    bp = json.loads(bp_path.read_text(encoding="utf-8"))
-    return {
-        "log": out,
-        "duration_s": bp["stream"]["duration_s"],
-        "estimated_bpm": bp["audio"]["estimated_bpm"],
-        "color_mood": bp["color_mood"],
-        "captions_present": bp["captions"]["present"],
-        "segments": [
-            {
-                "index": s["index"],
-                "start_s": s["start_s"],
-                "end_s": s["end_s"],
-                "duration_s": s["duration_s"],
-                "role": s["role"],
-                "transition_in": s["transition_in"],
-            }
-            for s in bp["segments"]
-        ],
-    }
+    try:
+        sdir = _session_dir(session_id)
+        ref_video = _find_reference_video(sdir)
+        bp_path = sdir / "work" / "reference_blueprint.json"
+        out = await _run_script(
+            "analyze_reference.py",
+            ["--video", str(ref_video), "--out", str(bp_path)],
+            cwd=REPO_ROOT,
+        )
+        bp = json.loads(bp_path.read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "log": out,
+            "duration_s": bp["stream"]["duration_s"],
+            "estimated_bpm": bp["audio"]["estimated_bpm"],
+            "color_mood": bp["color_mood"],
+            "captions_present": bp["captions"]["present"],
+            "segments": [
+                {
+                    "index": s["index"],
+                    "start_s": s["start_s"],
+                    "end_s": s["end_s"],
+                    "duration_s": s["duration_s"],
+                    "role": s["role"],
+                    "transition_in": s["transition_in"],
+                }
+                for s in bp["segments"]
+            ],
+        }
+    except Exception as exc:
+        print(f"[analyze_reference] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
 async def analyze_media(session_id: str) -> dict[str, Any]:
     """Analyze uploaded user photos and videos for sharpness, motion, and face/body-safe bounding boxes."""
-    sdir = _session_dir(session_id)
-    media_dir = sdir / "input" / "media"
-    inv_path = sdir / "work" / "media_inventory.json"
-    out = await _run_script(
-        "analyze_media.py",
-        ["--media-dir", str(media_dir), "--out", str(inv_path)],
-        cwd=REPO_ROOT,
-    )
-    inv = json.loads(inv_path.read_text(encoding="utf-8"))
-    return {
-        "log": out,
-        "total_items": inv["total_items"],
-        "images": inv["images"],
-        "videos": inv["videos"],
-        "items": [
-            {
-                "id": it["id"],
-                "file": Path(it["path"]).name,
-                "type": it["type"],
-                "orientation": it["orientation"],
-                "quality_score": it["quality_score"],
-                "has_person": it["safe_subject_box"]["has_person"],
-            }
-            for it in inv["items"]
-        ],
-    }
+    try:
+        sdir = _session_dir(session_id)
+        media_dir = sdir / "input" / "media"
+        inv_path = sdir / "work" / "media_inventory.json"
+        out = await _run_script(
+            "analyze_media.py",
+            ["--media-dir", str(media_dir), "--out", str(inv_path)],
+            cwd=REPO_ROOT,
+        )
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "log": out,
+            "total_items": inv["total_items"],
+            "images": inv["images"],
+            "videos": inv["videos"],
+            "items": [
+                {
+                    "id": it["id"],
+                    "file": Path(it["path"]).name,
+                    "type": it["type"],
+                    "orientation": it["orientation"],
+                    "quality_score": it["quality_score"],
+                    "has_person": it["safe_subject_box"]["has_person"],
+                }
+                for it in inv["items"]
+            ],
+        }
+    except Exception as exc:
+        print(f"[analyze_media] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()

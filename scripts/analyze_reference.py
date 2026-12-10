@@ -344,22 +344,23 @@ def extract_template_clip(ffmpeg_bin: str, video_path: Path, start_s: float, end
 
 
 def detect_captions_and_style(video_path: Path, segments: list[dict[str, Any]]) -> dict[str, Any]:
-    """Check if speech/captions exist; extract words via faster-whisper only if installed."""
+    """Check if speech/captions exist; extract words via faster-whisper unless DISABLE_WHISPER=1."""
     words: list[dict[str, Any]] = []
     speech_detected = False
-    try:
-        from faster_whisper import WhisperModel  # type: ignore
+    if os.getenv("DISABLE_WHISPER", "0") != "1":
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
 
-        model = WhisperModel("tiny", device="cpu", compute_type="int8")
-        segs, _ = model.transcribe(str(video_path), word_timestamps=True)
-        for seg in segs:
-            for w in seg.words or []:
-                txt = w.word.strip()
-                if txt:
-                    speech_detected = True
-                    words.append({"word": txt, "start": round(w.start, 2), "end": round(w.end, 2)})
-    except Exception:
-        pass
+            model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            segs, _ = model.transcribe(str(video_path), word_timestamps=True)
+            for seg in segs:
+                for w in seg.words or []:
+                    txt = w.word.strip()
+                    if txt:
+                        speech_detected = True
+                        words.append({"word": txt, "start": round(w.start, 2), "end": round(w.end, 2)})
+        except Exception:
+            pass
 
     avg_text_density = float(np.mean([s["visuals"]["text_band_density"] for s in segments])) if segments else 0.0
     present = speech_detected or avg_text_density > 0.06

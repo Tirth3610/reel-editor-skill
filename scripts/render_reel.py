@@ -18,6 +18,13 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
+try:
+    import pillow_heif  # type: ignore
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
 TARGET_W = 1080
 TARGET_H = 1920
 
