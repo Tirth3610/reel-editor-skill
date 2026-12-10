@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 work/
 output/
+server_sessions/
 *.mp4
 *.mov
 *.jpg

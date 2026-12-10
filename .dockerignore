@@ -1,0 +1,8 @@
+.git
+.venv
+node_modules
+work
+output
+server_sessions
+__pycache__
+*.pyc
