@@ -24,6 +24,7 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -346,7 +347,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-mcp_http_app = mcp.streamable_http_app(streamable_http_path="/")
+mcp_http_app = mcp.streamable_http_app(
+    streamable_http_path="/mcp",
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 
 
 @asynccontextmanager
@@ -363,7 +367,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(BearerAuthMiddleware)
-app.mount("/mcp", mcp_http_app)
+
+
+@app.get("/")
+def root() -> dict[str, str]:
+    return {"service": "reel-editor-mcp", "status": "ok", "mcp_endpoint": "/mcp"}
 
 
 @app.get("/health")
@@ -472,3 +480,7 @@ def download_output(session_id: str, filename: str):
         raise HTTPException(status_code=404, detail="File not generated yet")
     media_type = "video/mp4" if filename.endswith(".mp4") else "image/jpeg"
     return FileResponse(str(target), media_type=media_type, filename=filename)
+
+
+# Mount MCP at root after FastAPI routes so POST /mcp works without 307 trailing-slash redirects
+app.mount("/", mcp_http_app)
