@@ -57,7 +57,9 @@ def format_ass_time(seconds: float) -> str:
 
 
 def build_ass_subtitles(captions: dict[str, Any], out_ass: Path) -> Path | None:
-    if not captions.get("present") or not captions.get("words"):
+    custom_lines = captions.get("lines") or []
+    words = captions.get("words") or []
+    if not captions.get("present") or (not words and not custom_lines):
         return None
     style = captions.get("style") or {}
     font = style.get("font_family", "Montserrat")
@@ -75,27 +77,35 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: RefCap,{font},{font_size},{primary},{primary},{outline},&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,80,80,{margin_v},1
+Style: RefCap,{font},{font_size},{primary},{primary},{outline},&H90000000,-1,0,0,0,100,100,0,0,1,3,2,2,90,90,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    words = captions["words"]
     lines: list[str] = []
-    chunk: list[dict[str, Any]] = []
-    for w in words:
-        chunk.append(w)
-        if len(chunk) >= 3 or (len(chunk) >= 2 and w["word"].endswith((".", "!", "?", ","))):
+    if custom_lines:
+        for item in custom_lines:
+            txt = str(item.get("text", "")).strip().replace("{", "").replace("}", "")
+            if not txt:
+                continue
+            start = format_ass_time(float(item.get("start", 0.0)))
+            end = format_ass_time(max(float(item.get("end", 1.0)), float(item.get("start", 0.0)) + 0.3))
+            lines.append(f"Dialogue: 0,{start},{end},RefCap,,0,0,0,,{txt}")
+    else:
+        chunk: list[dict[str, Any]] = []
+        for w in words:
+            chunk.append(w)
+            if len(chunk) >= 3 or (len(chunk) >= 2 and w["word"].endswith((".", "!", "?", ","))):
+                text = " ".join(c["word"] for c in chunk).replace("{", "").replace("}", "")
+                start = format_ass_time(chunk[0]["start"])
+                end = format_ass_time(max(chunk[-1]["end"], chunk[0]["start"] + 0.25))
+                lines.append(f"Dialogue: 0,{start},{end},RefCap,,0,0,0,,{text}")
+                chunk = []
+        if chunk:
             text = " ".join(c["word"] for c in chunk).replace("{", "").replace("}", "")
             start = format_ass_time(chunk[0]["start"])
             end = format_ass_time(max(chunk[-1]["end"], chunk[0]["start"] + 0.25))
             lines.append(f"Dialogue: 0,{start},{end},RefCap,,0,0,0,,{text}")
-            chunk = []
-    if chunk:
-        text = " ".join(c["word"] for c in chunk).replace("{", "").replace("}", "")
-        start = format_ass_time(chunk[0]["start"])
-        end = format_ass_time(max(chunk[-1]["end"], chunk[0]["start"] + 0.25))
-        lines.append(f"Dialogue: 0,{start},{end},RefCap,,0,0,0,,{text}")
 
     out_ass.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
     return out_ass

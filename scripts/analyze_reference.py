@@ -344,6 +344,50 @@ def extract_template_clip(ffmpeg_bin: str, video_path: Path, start_s: float, end
     return str(out_clip)
 
 
+def _sample_caption_visual_style(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Estimate caption y_position and primary/outline colors from reference keyframes."""
+    best_y = 1340
+    best_color = "#FFFFFF"
+    best_edge = 0.0
+
+    for seg in segments:
+        kf = Path(seg.get("keyframe", ""))
+        if not kf.exists():
+            continue
+        img = cv2.imread(str(kf))
+        if img is None:
+            continue
+        resized = cv2.resize(img, (540, 960))
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 90, 200)
+        # Scan horizontal bands in IG safe vertical zone (y: 160..760 in 960h -> 320..1520 in 1920h)
+        for band_y in range(160, 740, 40):
+            band = edges[band_y : band_y + 60, 60:480]
+            density = float(np.mean(band)) / 255.0
+            if density > best_edge:
+                best_edge = density
+                best_y = int((band_y + 30) * 2)
+                roi = resized[band_y : band_y + 60, 60:480]
+                roi_gray = gray[band_y : band_y + 60, 60:480]
+                # Sample top 8% brightest pixels in the text edge band
+                thresh = np.percentile(roi_gray, 92)
+                bright_px = roi[roi_gray >= thresh]
+                if len(bright_px) > 0:
+                    b, g, r = [int(x) for x in np.median(bright_px, axis=0)]
+                    best_color = f"#{r:02X}{g:02X}{b:02X}"
+
+    # Pick contrasting outline
+    rgb_sum = sum(int(best_color.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
+    outline = "#000000" if rgb_sum > 300 else "#FFFFFF"
+    return {
+        "font_family": "Montserrat",
+        "primary_color": best_color,
+        "outline_color": outline,
+        "y_position": max(340, min(1460, best_y)),
+        "font_size": 62,
+    }
+
+
 def detect_captions_and_style(video_path: Path, segments: list[dict[str, Any]]) -> dict[str, Any]:
     """Check if speech/captions exist; extract words via faster-whisper unless DISABLE_WHISPER=1."""
     words: list[dict[str, Any]] = []
@@ -372,13 +416,7 @@ def detect_captions_and_style(video_path: Path, segments: list[dict[str, Any]]) 
     return {
         "present": True,
         "words": words,
-        "style": {
-            "font_family": "Montserrat",
-            "primary_color": "#FFFFFF",
-            "outline_color": "#000000",
-            "y_position": 1340,
-            "font_size": 62,
-        },
+        "style": _sample_caption_visual_style(segments),
     }
 
 

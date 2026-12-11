@@ -158,6 +158,7 @@ def parse_user_prompt(prompt: str) -> dict[str, Any]:
         "saturation_mult": 1.0,
         "force_transition": None,
         "replace_all_slots": False,
+        "keep_original_color": False,
         "effects": effects,
     }
     if any(k in p for k in ("warm", "golden", "sunset")):
@@ -191,7 +192,70 @@ def parse_user_prompt(prompt: str) -> dict[str, Any]:
     if any(k in p for k in ("no template", "only my photos", "replace all")):
         cfg["replace_all_slots"] = True
         effects.append("replace_all_slots")
+    if any(
+        k in p
+        for k in (
+            "original color",
+            "don't change color",
+            "dont change color",
+            "keep color",
+            "natural color",
+            "no color grade",
+            "no filter",
+            "preserve color",
+            "same color",
+        )
+    ):
+        cfg["keep_original_color"] = True
+        effects.append("keep_original_color")
     return cfg
+
+
+def expand_segments_for_media(
+    segments: list[dict[str, Any]],
+    beats: list[float],
+    num_items: int,
+    replace_all_slots: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    If the user uploaded MORE photos/videos than USER_REPLACE slots (e.g. 6 uploads for 3 slots),
+    subdivide the longest USER_REPLACE slots along beat timestamps so every upload is included.
+    """
+    segs = [dict(s) for s in segments]
+
+    def count_user(slist: list[dict[str, Any]]) -> int:
+        return sum(1 for s in slist if replace_all_slots or s.get("role") != "TEMPLATE_KEEP")
+
+    while count_user(segs) < num_items:
+        splittable = [
+            (i, s)
+            for i, s in enumerate(segs)
+            if (replace_all_slots or s.get("role") != "TEMPLATE_KEEP") and float(s["duration_s"]) >= 1.6
+        ]
+        if not splittable:
+            break
+        idx, target = max(splittable, key=lambda pair: float(pair[1]["duration_s"]))
+        s_t = float(target["start_s"])
+        e_t = float(target["end_s"])
+        mid = (s_t + e_t) / 2.0
+        # Snap split point to nearest beat inside [s_t + 0.75, e_t - 0.75] if available
+        valid_beats = [b for b in beats if (s_t + 0.75) <= b <= (e_t - 0.75)]
+        split_t = min(valid_beats, key=lambda b: abs(b - mid)) if valid_beats else round(mid, 3)
+
+        left = dict(target)
+        left["end_s"] = round(split_t, 3)
+        left["duration_s"] = round(split_t - s_t, 3)
+
+        right = dict(target)
+        right["start_s"] = round(split_t, 3)
+        right["duration_s"] = round(e_t - split_t, 3)
+        right["transition_in"] = "hard_cut"
+
+        segs[idx : idx + 1] = [left, right]
+
+    for new_idx, s in enumerate(segs, start=1):
+        s["index"] = new_idx
+    return segs
 
 
 def build_plan(
@@ -202,12 +266,21 @@ def build_plan(
 ) -> dict[str, Any]:
     items = inventory["items"]
     used_counts: dict[str, int] = {}
+    used_windows: dict[str, int] = {}
     ref_mood = blueprint["color_mood"]
     safe_margins = blueprint["safe_margins"]
     pcfg = prompt_cfg or {}
+    keep_orig_color = bool(pcfg.get("keep_original_color", False))
+    beats = [float(b) for b in (blueprint.get("audio") or {}).get("beat_timestamps_s", [])]
+    expanded_segments = expand_segments_for_media(
+        blueprint["segments"],
+        beats,
+        len(items),
+        replace_all_slots=bool(pcfg.get("replace_all_slots", False)),
+    )
     slots: list[dict[str, Any]] = []
 
-    for seg in blueprint["segments"]:
+    for seg in expanded_segments:
         if seg["role"] == "TEMPLATE_KEEP" and seg.get("template_clip") and not pcfg.get("replace_all_slots"):
             slots.append(
                 {
@@ -243,22 +316,38 @@ def build_plan(
         used_counts[best_item["path"]] = used_counts.get(best_item["path"], 0) + 1
 
         framing = compute_safe_framing(best_item, safe_margins)
-        color_grade = compute_color_grade(best_item["visuals"], ref_mood, pro_mode=pro_mode)
-        if pcfg:
-            color_grade["brightness_delta"] = round(
-                max(-0.25, min(0.25, color_grade["brightness_delta"] + float(pcfg.get("brightness_offset", 0.0)))), 3
-            )
-            color_grade["warmth_shift"] = round(
-                max(-0.20, min(0.20, color_grade["warmth_shift"] + float(pcfg.get("warmth_offset", 0.0)))), 3
-            )
-            color_grade["saturation_mult"] = round(
-                max(0.0, min(1.5, color_grade["saturation_mult"] * float(pcfg.get("saturation_mult", 1.0)))), 3
-            )
+        if keep_orig_color:
+            color_grade = {
+                "brightness_delta": 0.0,
+                "contrast_mult": 1.0,
+                "saturation_mult": 1.0,
+                "warmth_shift": 0.0,
+                "vignette": 0.0,
+            }
+        else:
+            color_grade = compute_color_grade(best_item["visuals"], ref_mood, pro_mode=pro_mode)
+            if pcfg:
+                color_grade["brightness_delta"] = round(
+                    max(-0.25, min(0.25, color_grade["brightness_delta"] + float(pcfg.get("brightness_offset", 0.0)))), 3
+                )
+                color_grade["warmth_shift"] = round(
+                    max(-0.20, min(0.20, color_grade["warmth_shift"] + float(pcfg.get("warmth_offset", 0.0)))), 3
+                )
+                color_grade["saturation_mult"] = round(
+                    max(0.0, min(1.5, color_grade["saturation_mult"] * float(pcfg.get("saturation_mult", 1.0)))), 3
+                )
 
         source_start = 0.0
         if best_item["type"] == "video":
             v_dur = float(best_item.get("duration_s") or 0.0)
-            source_start = min(float(best_item.get("best_start_s", 0.0)), max(0.0, v_dur - seg["duration_s"]))
+            windows = best_item.get("highlight_windows") or []
+            win_idx = used_windows.get(best_item["path"], 0)
+            used_windows[best_item["path"]] = win_idx + 1
+            if windows:
+                chosen_start = float(windows[win_idx % len(windows)]["start_s"])
+            else:
+                chosen_start = float(best_item.get("best_start_s", 0.0))
+            source_start = min(chosen_start, max(0.0, v_dur - seg["duration_s"]))
 
         motion = "zoom_in_subtle" if best_item["type"] == "image" else "native_video"
         transition_in = seg.get("transition_in", "hard_cut")
@@ -301,6 +390,7 @@ def main() -> None:
     parser.add_argument("--blueprint", default="work/reference_blueprint.json", help="Reference blueprint JSON")
     parser.add_argument("--inventory", default="work/media_inventory.json", help="User media inventory JSON")
     parser.add_argument("--prompt", default="", help="Optional user editing style prompt")
+    parser.add_argument("--keep-original-color", action="store_true", help="Disable all color grading on user media")
     parser.add_argument("--out", default="work/edit_plan.json", help="Output edit plan JSON")
     args = parser.parse_args()
 
@@ -311,6 +401,10 @@ def main() -> None:
         raise RuntimeError("media_inventory.json has no items.")
 
     prompt_cfg = parse_user_prompt(args.prompt)
+    if args.keep_original_color:
+        prompt_cfg["keep_original_color"] = True
+        if "keep_original_color" not in prompt_cfg["effects"]:
+            prompt_cfg["effects"].append("keep_original_color")
     plan = {
         "reference_video": blueprint["reference_video"],
         "total_duration_s": blueprint["stream"]["duration_s"],

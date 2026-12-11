@@ -161,7 +161,16 @@ def _load_job(job_id: str) -> dict[str, Any] | None:
 
 # ---------------- MCP Server ----------------
 
-mcp = MCPServer("reel-editor")
+CREATIVE_DIRECTOR_INSTRUCTIONS = """You are the Creative Director & Pro Reel Editor at the center of the reel-editor harness.
+Always use your own visual intelligence — never run on autopilot:
+1. Call create_session() -> give upload_url to the user.
+2. Once uploaded, call analyze_reference(session_id) and analyze_media(session_id). Visually inspect ALL returned keyframe thumbnails, ALL user media thumbnails, and each video's highlight_windows.
+3. Think slot-by-slot (hook -> buildup -> climax -> outro): decide which user photo/video fits each slot best, which exact source_start_s highlight moment to use (never repeat the same moment), whether to split/reorder/merge slots, whether to keep original colors (if the user asks not to change colors), and what captions/font/colors match the reference.
+4. Call plan_edit(...) as a starting draft, then actively customize it using set_custom_timeline(...) (for full timeline/order/split/duration control) or patch_plan(...) (for per-slot timestamps, media, transitions, colors, and captions).
+5. Render 'exact' first via start_render(session_id, variant='exact'), poll get_job_status, then call compare_reels to visually inspect comparison_strip.jpg. If anything is off, patch and re-render 'exact'.
+6. Finally, craft and render 'aesthetic_pro' (elevated pro-editor polish while preserving faces/bodies and 1080x1920 IG/TikTok/Shorts safe margins)."""
+
+mcp = MCPServer("reel-editor", instructions=CREATIVE_DIRECTOR_INSTRUCTIONS)
 
 
 @mcp.tool()
@@ -227,6 +236,7 @@ async def analyze_reference(session_id: str) -> list[TextContent | ImageContent]
             "estimated_bpm": bp["audio"]["estimated_bpm"],
             "color_mood": bp["color_mood"],
             "captions_present": bp["captions"]["present"],
+            "caption_style": bp["captions"].get("style"),
             "segments": [
                 {
                     "index": s["index"],
@@ -278,6 +288,9 @@ async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
                     "type": it["type"],
                     "orientation": it["orientation"],
                     "quality_score": it["quality_score"],
+                    "duration_s": it.get("duration_s"),
+                    "best_start_s": it.get("best_start_s"),
+                    "highlight_windows": it.get("highlight_windows", []),
                     "has_person": it["safe_subject_box"]["has_person"],
                 }
                 for it in inv["items"]
@@ -300,8 +313,12 @@ async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
 
 
 @mcp.tool()
-async def plan_edit(session_id: str, user_prompt: str = "") -> dict[str, Any]:
-    """Create both exact_plan and aesthetic_pro_plan mapping user media into reference slots, honoring user_prompt."""
+async def plan_edit(
+    session_id: str,
+    user_prompt: str = "",
+    keep_original_color: bool = False,
+) -> dict[str, Any]:
+    """Create both exact_plan and aesthetic_pro_plan mapping user media into reference slots, honoring user_prompt and keep_original_color."""
     try:
         sdir = _session_dir(session_id)
         bp_path = sdir / "work" / "reference_blueprint.json"
@@ -313,6 +330,8 @@ async def plan_edit(session_id: str, user_prompt: str = "") -> dict[str, Any]:
         cmd_args = ["--blueprint", str(bp_path), "--inventory", str(inv_path), "--out", str(plan_path)]
         if effective_prompt:
             cmd_args.extend(["--prompt", effective_prompt])
+        if keep_original_color:
+            cmd_args.append("--keep-original-color")
         out = await _run_script("plan_edit.py", cmd_args, cwd=REPO_ROOT)
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         return {
@@ -324,10 +343,15 @@ async def plan_edit(session_id: str, user_prompt: str = "") -> dict[str, Any]:
             "slots": [
                 {
                     "index": s["index"],
+                    "start_s": s["start_s"],
+                    "end_s": s["end_s"],
+                    "duration_s": s["duration_s"],
                     "role": s["role"],
                     "source_file": Path(s["source_path"]).name,
+                    "source_start_s": s["source_start_s"],
                     "framing_mode": s["framing"]["mode"],
                     "transition_in": s["transition_in"],
+                    "color_grade": s["color_grade"],
                 }
                 for s in plan["exact_plan"]["slots"]
             ],
@@ -340,36 +364,238 @@ async def plan_edit(session_id: str, user_prompt: str = "") -> dict[str, Any]:
 @mcp.tool()
 def patch_plan(
     session_id: str,
-    slot_index: int,
+    slot_index: int = 0,
     variant: str = "both",
     brightness_delta: float | None = None,
+    contrast_mult: float | None = None,
+    saturation_mult: float | None = None,
+    warmth_shift: float | None = None,
+    vignette: float | None = None,
     media_filename: str | None = None,
+    source_start_s: float | None = None,
+    transition_in: str | None = None,
+    motion: str | None = None,
+    keep_original_color: bool | None = None,
+    captions_present: bool | None = None,
+    caption_font: str | None = None,
+    caption_color: str | None = None,
+    caption_outline_color: str | None = None,
+    caption_y_position: int | None = None,
+    caption_font_size: int | None = None,
+    caption_lines: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Adjust a specific slot's brightness or swap its assigned user media file before re-rendering."""
+    """
+    AI Creative Director tool: refine slot media, video timestamp (source_start_s),
+    transitions, motion, color grading, keep_original_color (removes all color edits),
+    or reference-matched captions (font, color, position, lines). Use slot_index=0 for global updates.
+    """
     try:
         sdir = _session_dir(session_id)
         plan_path = sdir / "work" / "edit_plan.json"
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         keys = ["exact_plan", "aesthetic_pro_plan"] if variant == "both" else [f"{variant}_plan"]
         updated = 0
+
         for k in keys:
-            for slot in plan[k]["slots"]:
-                if int(slot["index"]) != int(slot_index):
-                    continue
-                if brightness_delta is not None:
-                    slot["color_grade"]["brightness_delta"] = round(max(-0.25, min(0.25, float(brightness_delta))), 3)
+            if keep_original_color:
+                for slot in plan[k]["slots"]:
+                    slot["color_grade"] = {
+                        "brightness_delta": 0.0,
+                        "contrast_mult": 1.0,
+                        "saturation_mult": 1.0,
+                        "warmth_shift": 0.0,
+                        "vignette": 0.0,
+                    }
                     updated += 1
-                if media_filename:
-                    cand = (sdir / "input" / "media" / Path(media_filename).name).resolve()
-                    if not cand.exists():
-                        raise FileNotFoundError(f"Media file not found in session: {media_filename}")
-                    slot["source_path"] = str(cand)
-                    slot["source_type"] = "video" if cand.suffix.lower() in VIDEO_EXTS else "image"
-                    updated += 1
+
+            # Caption overrides
+            caps = plan[k].setdefault("captions", {"present": False, "words": [], "style": None})
+            if captions_present is not None:
+                caps["present"] = bool(captions_present)
+                updated += 1
+            if any(x is not None for x in (caption_font, caption_color, caption_outline_color, caption_y_position, caption_font_size)):
+                style = caps.get("style") or {
+                    "font_family": "Montserrat",
+                    "primary_color": "#FFFFFF",
+                    "outline_color": "#000000",
+                    "y_position": 1340,
+                    "font_size": 62,
+                }
+                if caption_font is not None:
+                    style["font_family"] = caption_font
+                if caption_color is not None:
+                    style["primary_color"] = caption_color
+                if caption_outline_color is not None:
+                    style["outline_color"] = caption_outline_color
+                if caption_y_position is not None:
+                    style["y_position"] = max(320, min(1480, int(caption_y_position)))
+                if caption_font_size is not None:
+                    style["font_size"] = max(32, min(110, int(caption_font_size)))
+                caps["style"] = style
+                updated += 1
+            if caption_lines is not None:
+                caps["lines"] = caption_lines
+                caps["present"] = True if len(caption_lines) > 0 else caps.get("present", False)
+                updated += 1
+
+            # Per-slot overrides
+            if slot_index > 0:
+                for slot in plan[k]["slots"]:
+                    if int(slot["index"]) != int(slot_index):
+                        continue
+                    if brightness_delta is not None:
+                        slot["color_grade"]["brightness_delta"] = round(max(-0.25, min(0.25, float(brightness_delta))), 3)
+                        updated += 1
+                    if contrast_mult is not None:
+                        slot["color_grade"]["contrast_mult"] = round(max(0.7, min(1.4, float(contrast_mult))), 3)
+                        updated += 1
+                    if saturation_mult is not None:
+                        slot["color_grade"]["saturation_mult"] = round(max(0.0, min(1.6, float(saturation_mult))), 3)
+                        updated += 1
+                    if warmth_shift is not None:
+                        slot["color_grade"]["warmth_shift"] = round(max(-0.25, min(0.25, float(warmth_shift))), 3)
+                        updated += 1
+                    if vignette is not None:
+                        slot["color_grade"]["vignette"] = round(max(0.0, min(0.35, float(vignette))), 3)
+                        updated += 1
+                    if source_start_s is not None:
+                        slot["source_start_s"] = max(0.0, round(float(source_start_s), 3))
+                        updated += 1
+                    if transition_in is not None:
+                        slot["transition_in"] = transition_in
+                        updated += 1
+                    if motion is not None:
+                        slot["motion"] = motion
+                        updated += 1
+                    if media_filename:
+                        cand = (sdir / "input" / "media" / Path(media_filename).name).resolve()
+                        if not cand.exists():
+                            raise FileNotFoundError(f"Media file not found in session: {media_filename}")
+                        slot["source_path"] = str(cand)
+                        slot["source_type"] = "video" if cand.suffix.lower() in VIDEO_EXTS else "image"
+                        updated += 1
+
         plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
         return {"ok": True, "session_id": session_id, "slot_index": slot_index, "updated_fields": updated}
     except Exception as exc:
         print(f"[patch_plan] ERROR: {exc}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def set_custom_timeline(
+    session_id: str,
+    slots: list[dict[str, Any]],
+    variant: str = "exact",
+    keep_original_color: bool = False,
+    captions: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Full AI Creative Director timeline control: replace the slot list for 'exact', 'aesthetic_pro', or 'both'
+    with custom-ordered, split, or merged slots.
+    Each slot dict accepts:
+      - start_s (float), end_s (float)
+      - role: 'USER_REPLACE' or 'TEMPLATE_KEEP'
+      - template_segment_index (int, for TEMPLATE_KEEP)
+      - media_filename (str, for USER_REPLACE), source_start_s (float)
+      - transition_in: 'hard_cut' | 'flash_cut' | 'smooth_crossfade'
+      - motion: 'native_video' | 'zoom_in_subtle' | 'ken_burns_beat_zoom'
+      - color_grade: optional dict {brightness_delta, contrast_mult, saturation_mult, warmth_shift, vignette}
+    """
+    try:
+        from scripts.plan_edit import TARGET_H, TARGET_W, compute_safe_framing
+
+        if variant not in ("exact", "aesthetic_pro", "both"):
+            raise ValueError("variant must be 'exact', 'aesthetic_pro', or 'both'")
+        if not slots:
+            raise ValueError("slots list cannot be empty")
+
+        sdir = _session_dir(session_id)
+        bp = json.loads((sdir / "work" / "reference_blueprint.json").read_text(encoding="utf-8"))
+        inv = json.loads((sdir / "work" / "media_inventory.json").read_text(encoding="utf-8"))
+        plan_path = sdir / "work" / "edit_plan.json"
+        plan = (
+            json.loads(plan_path.read_text(encoding="utf-8"))
+            if plan_path.exists()
+            else {
+                "reference_video": bp["reference_video"],
+                "total_duration_s": bp["stream"]["duration_s"],
+                "exact_plan": {"variant": "exact", "canvas": {"width": TARGET_W, "height": TARGET_H, "fps": bp["stream"]["fps"]}, "audio_file": bp.get("audio_file"), "captions": bp["captions"], "slots": []},
+                "aesthetic_pro_plan": {"variant": "aesthetic_pro", "canvas": {"width": TARGET_W, "height": TARGET_H, "fps": bp["stream"]["fps"]}, "audio_file": bp.get("audio_file"), "captions": bp["captions"], "slots": []},
+            }
+        )
+
+        items_by_name = {Path(it["path"]).name: it for it in inv.get("items", [])}
+        seg_by_idx = {int(s["index"]): s for s in bp.get("segments", [])}
+        safe_margins = bp["safe_margins"]
+        neutral_grade = {"brightness_delta": 0.0, "contrast_mult": 1.0, "saturation_mult": 1.0, "warmth_shift": 0.0, "vignette": 0.0}
+
+        built_slots: list[dict[str, Any]] = []
+        for idx, raw in enumerate(slots, start=1):
+            start_s = round(float(raw["start_s"]), 3)
+            end_s = round(float(raw["end_s"]), 3)
+            dur_s = round(max(0.2, end_s - start_s), 3)
+            role = str(raw.get("role", "USER_REPLACE"))
+
+            if role == "TEMPLATE_KEEP":
+                t_idx = int(raw.get("template_segment_index", idx))
+                ref_seg = seg_by_idx.get(t_idx)
+                t_clip = ref_seg.get("template_clip") if ref_seg else None
+                if not t_clip:
+                    raise ValueError(f"No template_clip available for segment index {t_idx}")
+                built_slots.append(
+                    {
+                        "index": idx,
+                        "start_s": start_s,
+                        "end_s": end_s,
+                        "duration_s": dur_s,
+                        "role": "TEMPLATE_KEEP",
+                        "source_type": "template_clip",
+                        "source_path": t_clip,
+                        "source_start_s": 0.0,
+                        "transition_in": str(raw.get("transition_in", "hard_cut")),
+                        "motion": "none",
+                        "framing": {"mode": "template_passthrough", "aspect_ratio_locked": True, "face_body_untouched": True, "safe_box": safe_margins["safe_box"], "crop": None},
+                        "color_grade": dict(neutral_grade),
+                    }
+                )
+                continue
+
+            fname = Path(str(raw["media_filename"])).name
+            item = items_by_name.get(fname)
+            if not item:
+                raise FileNotFoundError(f"Media file not found in inventory: {fname}")
+
+            framing = compute_safe_framing(item, safe_margins)
+            grade = dict(neutral_grade) if keep_original_color else {**neutral_grade, **(raw.get("color_grade") or {})}
+            default_motion = "native_video" if item["type"] == "video" else "zoom_in_subtle"
+            built_slots.append(
+                {
+                    "index": idx,
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "duration_s": dur_s,
+                    "role": "USER_REPLACE",
+                    "source_type": item["type"],
+                    "source_path": item["path"],
+                    "source_start_s": round(max(0.0, float(raw.get("source_start_s", 0.0))), 3),
+                    "transition_in": str(raw.get("transition_in", "hard_cut")),
+                    "motion": str(raw.get("motion", default_motion)),
+                    "framing": framing,
+                    "color_grade": grade,
+                }
+            )
+
+        keys = ["exact_plan", "aesthetic_pro_plan"] if variant == "both" else [f"{variant}_plan"]
+        for k in keys:
+            plan[k]["slots"] = built_slots
+            if captions is not None:
+                plan[k]["captions"] = captions
+
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return {"ok": True, "session_id": session_id, "variant": variant, "slot_count": len(built_slots)}
+    except Exception as exc:
+        print(f"[set_custom_timeline] ERROR: {exc}", file=sys.stderr, flush=True)
         return {"ok": False, "error": str(exc)}
 
 

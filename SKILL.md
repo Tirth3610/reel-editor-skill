@@ -19,9 +19,13 @@ Think and act like a **taste-driven, pro video editor making a banger reel**.
 3. **Platform Safe Margins (`1080×1920`):** Keep all captions, titles, and critical faces inside Instagram Reels / TikTok / YouTube Shorts safe margins (`top >= 250px`, `bottom <= 1540px`, `left >= 60px`, `right <= 940px`).
 4. **Dual Delivery + Critic Loop:** Always produce `reel-exact.mp4`, critique it side-by-side against the reference, refine until satisfied, and also deliver an elevated `reel-aesthetic-pro.mp4` (upgraded color harmony, easing, and transitions).
 
-## Workflow
-1. **Deconstruct Reference:** `python3 scripts/analyze_reference.py --video <ref.mp4> --out work/reference_blueprint.json`
-2. **Analyze User Media:** `python3 scripts/analyze_media.py --media-dir <raw_media/> --out work/media_catalog.json`
-3. **Plan Edit (Exact + Aesthetic Pro):** `python3 scripts/plan_edit.py --blueprint work/reference_blueprint.json --media work/media_catalog.json --out-dir work/`
-4. **Render Both Versions (`1080×1920` CRF 17):** `node scripts/render_reel.mjs --work-dir work/ --out-dir output/`
-5. **Side-by-Side Critic & Iterate:** `python3 scripts/compare_reels.py --ref <ref.mp4> --candidate output/reel-exact.mp4 --out-dir work/critic/` — inspect contact sheets & metrics, fix any gaps in `edit_plan.json`, re-render, and iterate on user feedback.
+## Workflow (AI Creative Director at the Center)
+1. **Deconstruct Reference:** `.venv/bin/python scripts/analyze_reference.py --video <ref.mp4> [--audio <custom_audio>] --out work/reference_blueprint.json`
+   - Visually inspect all extracted keyframes in `work/ref_frames/` to understand the story, hook, color mood, transitions, and caption style.
+2. **Analyze User Media:** `.venv/bin/python scripts/analyze_media.py --media-dir <raw_media/> --out work/media_inventory.json`
+   - Visually inspect user photos/videos and each video's `highlight_windows` (distinct non-overlapping best moments).
+3. **Draft & Customize Edit Plan (Never Autopilot):** `.venv/bin/python scripts/plan_edit.py --blueprint work/reference_blueprint.json --inventory work/media_inventory.json [--prompt "<user notes>"] [--keep-original-color] --out work/edit_plan.json`
+   - Review `work/edit_plan.json` and use your own creative judgment (`set_custom_timeline` / `patch_plan` in MCP, or editing `edit_plan.json` directly) to choose the best clip order, distinct `source_start_s` timestamps, transitions, captions, and color grading (or zero color grading if the user asks to keep original colors).
+4. **Render Exact First (`1080×1920` CRF 17, Zero AI Fingerprints):** `.venv/bin/python scripts/render_reel.py --plan work/edit_plan.json --out-dir output --variant exact`
+5. **Side-by-Side Critic & Iterate:** `.venv/bin/python scripts/compare_reels.py --reference <ref.mp4> --candidate output/reel-exact.mp4 --blueprint work/reference_blueprint.json --out-report work/critique_report.json --out-strip output/comparison_strip.jpg`
+   - Visually inspect `output/comparison_strip.jpg` and metrics, refine any gaps, re-render `exact` if needed, then craft and render `aesthetic_pro` (`--variant aesthetic_pro`).

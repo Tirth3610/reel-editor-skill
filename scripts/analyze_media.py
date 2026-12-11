@@ -226,7 +226,7 @@ def analyze_video(
     info = probe_video_stream(ffprobe_bin, path)
     cap = cv2.VideoCapture(str(path))
     dur = max(0.2, info["duration_s"])
-    sample_times = np.linspace(0.05 * dur, 0.92 * dur, num=min(10, max(3, int(dur * 2))))
+    sample_times = np.linspace(0.04 * dur, 0.92 * dur, num=min(18, max(5, int(dur * 2))))
 
     all_faces: list[tuple[int, int, int, int]] = []
     samples: list[dict[str, Any]] = []
@@ -258,6 +258,23 @@ def analyze_video(
 
     best = max(samples, key=lambda s: s["score"])
     best_start = round(max(0.0, best["t"] - 0.5), 3)
+
+    # Extract up to 6 non-overlapping highlight windows spaced >= 1.5s apart
+    highlight_windows: list[dict[str, Any]] = []
+    for cand in sorted(samples, key=lambda s: s["score"], reverse=True):
+        cand_start = round(max(0.0, cand["t"] - 0.5), 3)
+        if all(abs(cand_start - w["start_s"]) >= 1.5 for w in highlight_windows):
+            highlight_windows.append(
+                {
+                    "start_s": cand_start,
+                    "score": round(cand["score"], 3),
+                    "motion": round(cand["motion"], 4),
+                }
+            )
+        if len(highlight_windows) >= 6:
+            break
+    highlight_windows.sort(key=lambda w: w["start_s"])
+
     avg_motion = round(float(np.mean([s["motion"] for s in samples])), 4)
     avg_metrics = {
         k: round(float(np.mean([s["metrics"][k] for s in samples])), 3)
@@ -277,6 +294,7 @@ def analyze_video(
         "orientation": orientation_label(actual_w, actual_h),
         "duration_s": info["duration_s"],
         "best_start_s": best_start,
+        "highlight_windows": highlight_windows,
         "motion_score": avg_motion,
         "quality_score": quality,
         "safe_subject_box": safe_box,
