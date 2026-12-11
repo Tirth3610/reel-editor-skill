@@ -50,13 +50,7 @@ MAX_RENDER_CONCURRENCY = int(os.getenv("MAX_RENDER_CONCURRENCY", "2"))
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
 AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"}
-ALLOWED_DOWNLOADS = {
-    "reel-exact.mp4",
-    "reel-aesthetic-pro.mp4",
-    "comparison_strip.jpg",
-    "template-guide.mp4",
-    "template-pack.zip",
-}
+ALLOWED_DOWNLOADS = {"reel-exact.mp4", "reel-aesthetic-pro.mp4", "comparison_strip.jpg"}
 
 RENDER_SEMAPHORE = asyncio.Semaphore(MAX_RENDER_CONCURRENCY)
 JOBS: dict[str, dict[str, Any]] = {}
@@ -259,8 +253,7 @@ async def _pre_normalize_4k_videos(media_dir: Path) -> list[str]:
 CREATIVE_DIRECTOR_INSTRUCTIONS = """You are the Creative Director & Pro Reel Editor at the center of the reel-editor harness.
 Always use your own visual intelligence — never run on autopilot:
 1. Call create_session() -> give upload_url to the user.
-   - TEMPLATE-ONLY MODE: If the user uploads ONLY a reference reel and asks for a template ("give me the template for this"), call analyze_reference(session_id) -> build_template(session_id), and return the template-guide.mp4 & template-pack.zip download links + VN Editor steps. Do NOT ask for user photos/videos or run analyze_media/plan_edit.
-2. Once uploaded (for full AI reel editing), call analyze_reference(session_id) and analyze_media(session_id). Visually inspect ALL returned keyframe thumbnails, ALL user media thumbnails, and each video's highlight_windows.
+2. Once uploaded, call analyze_reference(session_id) and analyze_media(session_id). Visually inspect ALL returned keyframe thumbnails, ALL user media thumbnails, and each video's highlight_windows.
 3. Think slot-by-slot (hook -> buildup -> climax -> outro): decide which user photo/video fits each slot best, which exact source_start_s highlight moment to use (never repeat the same moment), whether to split/reorder/merge slots, whether to keep original colors (if the user asks not to change colors), and what captions/font/colors match the reference.
 4. Call plan_edit(...) as a starting draft, then actively customize it using set_custom_timeline(...) (for full timeline/order/split/duration control) or patch_plan(...) (for per-slot timestamps, media, transitions, colors, and captions).
 5. ALWAYS render 'exact' FIRST via start_render(session_id, variant='exact') — never pass variant='both' upfront. Poll get_job_status until reel-exact.mp4 is ready and share its download link immediately.
@@ -361,57 +354,6 @@ async def analyze_reference(session_id: str) -> list[TextContent | ImageContent]
 
 
 @mcp.tool()
-async def build_template(session_id: str) -> dict[str, Any]:
-    """
-    Build a downloadable blank-slot template (template-guide.mp4 + template-pack.zip)
-    from the uploaded reference reel ONLY (no user media required), keeping TEMPLATE_KEEP
-    clips, exact song, and reference captions/text for VN Editor / CapCut / Canva.
-    """
-    try:
-        sdir = _session_dir(session_id)
-        ref_video = _find_reference_video(sdir)
-        bp_path = sdir / "work" / "reference_blueprint.json"
-        if not bp_path.exists():
-            custom_audio = _find_custom_audio(sdir)
-            cmd_args = ["--video", str(ref_video), "--out", str(bp_path)]
-            if custom_audio:
-                cmd_args.extend(["--audio", str(custom_audio)])
-            await _run_script("analyze_reference.py", cmd_args, cwd=REPO_ROOT)
-
-        out = await _run_script(
-            "build_template.py",
-            ["--blueprint", str(bp_path), "--out-dir", str(sdir / "output")],
-            cwd=REPO_ROOT,
-        )
-        bp = json.loads(bp_path.read_text(encoding="utf-8"))
-        keep_n = sum(1 for s in bp["segments"] if s["role"] == "TEMPLATE_KEEP")
-        user_n = sum(1 for s in bp["segments"] if s["role"] == "USER_REPLACE")
-        return {
-            "ok": True,
-            "log": out,
-            "session_id": session_id,
-            "slot_count": len(bp["segments"]),
-            "template_keep_count": keep_n,
-            "user_slot_count": user_n,
-            "captions_present": bp["captions"]["present"],
-            "downloads": {
-                "template-guide.mp4": f"{PUBLIC_BASE_URL}/download/{session_id}/template-guide.mp4",
-                "template-pack.zip": f"{PUBLIC_BASE_URL}/download/{session_id}/template-pack.zip",
-            },
-            "vn_editor_steps": [
-                "1. Download template-guide.mp4 (or template-pack.zip for separate audio.mp3, captions.srt, and shot_sheet.txt).",
-                "2. Open VN Editor -> New Project -> import template-guide.mp4.",
-                "3. Tap Extract Audio on the clip so the song stays locked on the audio track.",
-                "4. Split at each numbered SLOT card change and tap Replace to insert your own photo or video.",
-                "5. (Optional) Import captions.srt from template-pack.zip into VN's Subtitle/Caption menu if you want editable text.",
-            ],
-        }
-    except Exception as exc:
-        print(f"[build_template] ERROR: {exc}", file=sys.stderr, flush=True)
-        return {"ok": False, "error": str(exc)}
-
-
-@mcp.tool()
 async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
     """Analyze uploaded user photos and videos and return thumbnails so you can visually pick the best shot per slot."""
     try:
@@ -460,57 +402,6 @@ async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
     except Exception as exc:
         print(f"[analyze_media] ERROR: {exc}", file=sys.stderr, flush=True)
         return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
-
-
-@mcp.tool()
-async def build_template(session_id: str) -> dict[str, Any]:
-    """
-    Build a downloadable blank-slot template (template-guide.mp4 + template-pack.zip)
-    from the uploaded reference reel ONLY (no user media required), keeping TEMPLATE_KEEP
-    clips, exact song, and reference captions/text for VN Editor / CapCut / Canva.
-    """
-    try:
-        sdir = _session_dir(session_id)
-        ref_video = _find_reference_video(sdir)
-        bp_path = sdir / "work" / "reference_blueprint.json"
-        if not bp_path.exists():
-            custom_audio = _find_custom_audio(sdir)
-            cmd_args = ["--video", str(ref_video), "--out", str(bp_path)]
-            if custom_audio:
-                cmd_args.extend(["--audio", str(custom_audio)])
-            await _run_script("analyze_reference.py", cmd_args, cwd=REPO_ROOT)
-
-        out = await _run_script(
-            "build_template.py",
-            ["--blueprint", str(bp_path), "--out-dir", str(sdir / "output")],
-            cwd=REPO_ROOT,
-        )
-        bp = json.loads(bp_path.read_text(encoding="utf-8"))
-        keep_n = sum(1 for s in bp["segments"] if s["role"] == "TEMPLATE_KEEP")
-        user_n = sum(1 for s in bp["segments"] if s["role"] == "USER_REPLACE")
-        return {
-            "ok": True,
-            "log": out,
-            "session_id": session_id,
-            "slot_count": len(bp["segments"]),
-            "template_keep_count": keep_n,
-            "user_slot_count": user_n,
-            "captions_present": bp["captions"]["present"],
-            "downloads": {
-                "template-guide.mp4": f"{PUBLIC_BASE_URL}/download/{session_id}/template-guide.mp4",
-                "template-pack.zip": f"{PUBLIC_BASE_URL}/download/{session_id}/template-pack.zip",
-            },
-            "vn_editor_steps": [
-                "1. Download template-guide.mp4 (or template-pack.zip for separate audio.mp3, captions.srt, and shot_sheet.txt).",
-                "2. Open VN Editor -> New Project -> import template-guide.mp4.",
-                "3. Tap Extract Audio on the clip so the song stays locked on the audio track.",
-                "4. Split at each numbered SLOT card change and tap Replace to insert your own photo or video.",
-                "5. (Optional) Import captions.srt from template-pack.zip into VN's Subtitle/Caption menu if you want editable text.",
-            ],
-        }
-    except Exception as exc:
-        print(f"[build_template] ERROR: {exc}", file=sys.stderr, flush=True)
-        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
@@ -922,57 +813,6 @@ async def compare_reels(session_id: str, candidate: str = "exact") -> list[TextC
         return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
 
-@mcp.tool()
-async def build_template(session_id: str) -> dict[str, Any]:
-    """
-    Build a downloadable blank-slot template (template-guide.mp4 + template-pack.zip)
-    from the uploaded reference reel ONLY (no user media required), keeping TEMPLATE_KEEP
-    clips, exact song, and reference captions/text for VN Editor / CapCut / Canva.
-    """
-    try:
-        sdir = _session_dir(session_id)
-        ref_video = _find_reference_video(sdir)
-        bp_path = sdir / "work" / "reference_blueprint.json"
-        if not bp_path.exists():
-            custom_audio = _find_custom_audio(sdir)
-            cmd_args = ["--video", str(ref_video), "--out", str(bp_path)]
-            if custom_audio:
-                cmd_args.extend(["--audio", str(custom_audio)])
-            await _run_script("analyze_reference.py", cmd_args, cwd=REPO_ROOT)
-
-        out = await _run_script(
-            "build_template.py",
-            ["--blueprint", str(bp_path), "--out-dir", str(sdir / "output")],
-            cwd=REPO_ROOT,
-        )
-        bp = json.loads(bp_path.read_text(encoding="utf-8"))
-        keep_n = sum(1 for s in bp["segments"] if s["role"] == "TEMPLATE_KEEP")
-        user_n = sum(1 for s in bp["segments"] if s["role"] == "USER_REPLACE")
-        return {
-            "ok": True,
-            "log": out,
-            "session_id": session_id,
-            "slot_count": len(bp["segments"]),
-            "template_keep_count": keep_n,
-            "user_slot_count": user_n,
-            "captions_present": bp["captions"]["present"],
-            "downloads": {
-                "template-guide.mp4": f"{PUBLIC_BASE_URL}/download/{session_id}/template-guide.mp4",
-                "template-pack.zip": f"{PUBLIC_BASE_URL}/download/{session_id}/template-pack.zip",
-            },
-            "vn_editor_steps": [
-                "1. Download template-guide.mp4 (or template-pack.zip for separate audio.mp3, captions.srt, and shot_sheet.txt).",
-                "2. Open VN Editor -> New Project -> import template-guide.mp4.",
-                "3. Tap Extract Audio on the clip so the song stays locked on the audio track.",
-                "4. Split at each numbered SLOT card change and tap Replace to insert your own photo or video.",
-                "5. (Optional) Import captions.srt from template-pack.zip into VN's Subtitle/Caption menu if you want editable text.",
-            ],
-        }
-    except Exception as exc:
-        print(f"[build_template] ERROR: {exc}", file=sys.stderr, flush=True)
-        return {"ok": False, "error": str(exc)}
-
-
 # ---------------- FastAPI + Auth + Mobile Upload UI ----------------
 
 
@@ -1046,7 +886,7 @@ def session_status(session_id: str) -> dict[str, Any]:
                     {
                         "name": p.name,
                         "url": f"/download/{session_id}/{p.name}",
-                        "type": "video" if p.name.endswith(".mp4") else ("zip" if p.name.endswith(".zip") else "image"),
+                        "type": "video" if p.name.endswith(".mp4") else "image",
                     }
                 )
     return {"session_id": session_id, "jobs": jobs, "outputs": outputs}
@@ -1132,8 +972,6 @@ def mobile_upload_page(session_id: str) -> str:
           for (const item of data.outputs) {{
             if (item.type === 'video') {{
               html += `<div><div style="font-size:.88rem;color:#cbd5e1;margin-top:8px;">${{item.name}}</div><video controls playsinline preload="metadata" src="${{item.url}}"></video><a class="btn dl" href="${{item.url}}" download="${{item.name}}">Download ${{item.name}}</a></div>`;
-            }} else if (item.type === 'zip') {{
-              html += `<div><div style="font-size:.88rem;color:#cbd5e1;margin-top:8px;">${{item.name}}</div><a class="btn dl" href="${{item.url}}" download="${{item.name}}">Download ${{item.name}}</a></div>`;
             }} else {{
               html += `<div><div style="font-size:.88rem;color:#cbd5e1;margin-top:8px;">${{item.name}}</div><img class="strip" src="${{item.url}}" alt="${{item.name}}"/><a class="btn dl" href="${{item.url}}" download="${{item.name}}">Download ${{item.name}}</a></div>`;
             }}
@@ -1215,11 +1053,7 @@ def download_output(session_id: str, filename: str):
     target = (sdir / "output" / filename).resolve()
     if not target.exists():
         raise HTTPException(status_code=404, detail="File not generated yet")
-    media_type = (
-        "video/mp4"
-        if filename.endswith(".mp4")
-        else ("application/zip" if filename.endswith(".zip") else "image/jpeg")
-    )
+    media_type = "video/mp4" if filename.endswith(".mp4") else "image/jpeg"
     return FileResponse(str(target), media_type=media_type, filename=filename)
 
 
