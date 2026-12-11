@@ -224,6 +224,9 @@ def render_slot(
             f"d={frames_n}:s={TARGET_W}x{TARGET_H}:fps={fps}"
         )
     else:
+        speed = max(0.5, min(2.0, float(slot.get("speed", 1.0))))
+        if abs(speed - 1.0) > 0.02:
+            post_filters.append(f"setpts={1.0 / speed:.4f}*PTS")
         post_filters.append(f"fps={fps}")
 
     post_filters.extend(build_color_filter(grade))
@@ -329,7 +332,13 @@ def render_variant(
 
         cmd.extend(["-map", "0:v:0"])
         if audio_file and Path(audio_file).exists():
-            cmd.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"])
+            total_dur = sum(float(s["duration_s"]) for s in slots)
+            fade_out_st = max(0.2, round(total_dur - 0.30, 3))
+            cmd.extend([
+                "-map", "1:a:0",
+                "-af", f"afade=t=in:st=0:d=0.10,afade=t=out:st={fade_out_st}:d=0.30",
+                "-c:a", "aac", "-b:a", "192k", "-shortest",
+            ])
 
         cmd.extend(
             [

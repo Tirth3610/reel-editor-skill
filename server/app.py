@@ -245,6 +245,7 @@ async def analyze_reference(session_id: str) -> list[TextContent | ImageContent]
                     "end_s": s["end_s"],
                     "duration_s": s["duration_s"],
                     "role": s["role"],
+                    "energy_level": s.get("energy_level", "medium"),
                     "transition_in": s["transition_in"],
                 }
                 for s in bp["segments"]
@@ -376,6 +377,7 @@ def patch_plan(
     source_start_s: float | None = None,
     transition_in: str | None = None,
     motion: str | None = None,
+    speed: float | None = None,
     keep_original_color: bool | None = None,
     captions_present: bool | None = None,
     caption_font: str | None = None,
@@ -467,6 +469,9 @@ def patch_plan(
                         updated += 1
                     if motion is not None:
                         slot["motion"] = motion
+                        updated += 1
+                    if speed is not None:
+                        slot["speed"] = max(0.5, min(2.0, round(float(speed), 2)))
                         updated += 1
                     if media_filename:
                         cand = (sdir / "input" / "media" / Path(media_filename).name).resolve()
@@ -582,6 +587,7 @@ def set_custom_timeline(
                     "source_start_s": round(max(0.0, float(raw.get("source_start_s", 0.0))), 3),
                     "transition_in": str(raw.get("transition_in", "hard_cut")),
                     "motion": str(raw.get("motion", default_motion)),
+                    "speed": max(0.5, min(2.0, round(float(raw.get("speed", 1.0)), 2))),
                     "framing": framing,
                     "color_grade": grade,
                 }

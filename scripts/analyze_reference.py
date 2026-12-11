@@ -157,6 +157,7 @@ def detect_audio_beats(ffmpeg_bin: str, video_path: Path, has_audio: bool) -> di
             "beat_timestamps_s": beats,
             "estimated_bpm": bpm,
             "rms_energy": round(rms_overall, 4),
+            "_energy_50ms": [round(float(x), 5) for x in energy],
         }
 
 
@@ -452,6 +453,9 @@ def main() -> None:
     audio_file = extract_reference_audio(ffmpeg_bin, audio_src, use_audio, out_path.parent / "audio.m4a")
     template_clips_dir = out_path.parent / "template_clips"
 
+    energy_curve = audio_info.pop("_energy_50ms", [])
+    avg_e = float(np.mean(energy_curve)) if energy_curve else 0.0
+
     cap = cv2.VideoCapture(str(video_path))
     face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
@@ -468,6 +472,15 @@ def main() -> None:
             else None
         )
         motion_hint = "zoom_in" if vis["motion_score"] < 0.03 else "match_motion"
+        seg_e_level = "medium"
+        if energy_curve and avg_e > 0:
+            i0 = max(0, int(s / 0.05))
+            i1 = max(i0 + 1, min(len(energy_curve), int(e / 0.05)))
+            seg_e = float(np.mean(energy_curve[i0:i1]))
+            if seg_e >= avg_e * 1.18:
+                seg_e_level = "peak"
+            elif seg_e <= avg_e * 0.78:
+                seg_e_level = "low"
         segments.append(
             {
                 "index": idx + 1,
@@ -477,6 +490,7 @@ def main() -> None:
                 "role": role,
                 "role_confidence": conf,
                 "role_reason": reason,
+                "energy_level": seg_e_level,
                 "transition_in": transition_in,
                 "template_clip": template_clip,
                 "motion_hint": motion_hint,
