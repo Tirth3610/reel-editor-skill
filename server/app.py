@@ -160,6 +160,94 @@ def _load_job(job_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _find_bin(name: str) -> str:
+    if name == "ffmpeg":
+        cand = REPO_ROOT / "node_modules" / "ffmpeg-static" / "ffmpeg"
+        if cand.exists():
+            return str(cand)
+    elif name == "ffprobe":
+        cand = REPO_ROOT / "node_modules" / "ffprobe-static" / "bin" / "linux" / "x64" / "ffprobe"
+        if cand.exists():
+            return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(f"Required binary '{name}' not found.")
+
+
+async def _pre_normalize_4k_videos(media_dir: Path) -> list[str]:
+    """
+    Cloud-only optimization: downscale >1080p phone videos once into a clean 1080p
+    working copy so Render's 512MB RAM container never OOMs during multi-slot rendering.
+    (Standalone local skill scripts remain untouched and use full 4K originals.)
+    """
+    normalized: list[str] = []
+    if not media_dir.exists():
+        return normalized
+    ffprobe_bin = _find_bin("ffprobe")
+    ffmpeg_bin = _find_bin("ffmpeg")
+    for p in sorted(media_dir.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+            continue
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                str(p),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            streams = json.loads(stdout.decode("utf-8") or "{}").get("streams", [])
+            if not streams:
+                continue
+            w, h = int(streams[0].get("width", 0)), int(streams[0].get("height", 0))
+            if max(w, h) <= 1920:
+                continue
+            tmp_out = p.with_name(f".norm_{p.stem}.mp4")
+            vf = "scale='if(gt(iw,ih),1920,-2)':'if(gt(iw,ih),-2,1920)':flags=bilinear,fps=30"
+            enc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(p),
+                "-vf",
+                vf,
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-x264-params",
+                "rc-lookahead=10:ref=1",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(tmp_out),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await enc.communicate()
+            if enc.returncode == 0 and tmp_out.exists():
+                tmp_out.replace(p)
+                normalized.append(p.name)
+            else:
+                tmp_out.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[_pre_normalize_4k_videos] skipped {p.name}: {exc}", file=sys.stderr, flush=True)
+    return normalized
+
+
 # ---------------- MCP Server ----------------
 
 CREATIVE_DIRECTOR_INSTRUCTIONS = """You are the Creative Director & Pro Reel Editor at the center of the reel-editor harness.
@@ -271,6 +359,7 @@ async def analyze_media(session_id: str) -> list[TextContent | ImageContent]:
     try:
         sdir = _session_dir(session_id)
         media_dir = sdir / "input" / "media"
+        await _pre_normalize_4k_videos(media_dir)
         inv_path = sdir / "work" / "media_inventory.json"
         out = await _run_script(
             "analyze_media.py",
@@ -768,37 +857,73 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/sessions/{session_id}/status")
+def session_status(session_id: str) -> dict[str, Any]:
+    sdir = _session_dir(session_id)
+    if not sdir.exists():
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    jobs: list[dict[str, Any]] = []
+    work_dir = sdir / "work"
+    if work_dir.exists():
+        for p in sorted(work_dir.glob("job_*.json"), key=lambda x: x.stat().st_mtime):
+            try:
+                j = json.loads(p.read_text(encoding="utf-8"))
+                jid = j.get("job_id", "")
+                if j.get("status") in ("queued", "running") and jid not in ACTIVE_TASKS:
+                    j["status"] = "error"
+                    j["error"] = "Render worker interrupted by server restart."
+                jobs.append({"job_id": jid, "status": j.get("status"), "error": j.get("error")})
+            except Exception:
+                pass
+
+    outputs: list[dict[str, str]] = []
+    out_dir = sdir / "output"
+    if out_dir.exists():
+        for p in sorted(out_dir.iterdir()):
+            if p.is_file() and p.name in ALLOWED_DOWNLOADS:
+                outputs.append(
+                    {
+                        "name": p.name,
+                        "url": f"/download/{session_id}/{p.name}",
+                        "type": "video" if p.name.endswith(".mp4") else "image",
+                    }
+                )
+    return {"session_id": session_id, "jobs": jobs, "outputs": outputs}
+
+
 @app.get("/u/{session_id}", response_class=HTMLResponse)
 def mobile_upload_page(session_id: str) -> str:
     sdir = _session_dir(session_id)
     if not sdir.exists():
         raise HTTPException(status_code=404, detail="Session not found")
-    outputs = [p.name for p in sorted((sdir / "output").iterdir()) if p.is_file() and p.name in ALLOWED_DOWNLOADS]
-    dl_html = "".join(
-        f'<a class="btn dl" href="/download/{session_id}/{name}" download>{name}</a>' for name in outputs
-    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Reel Editor Upload — {session_id}</title>
+  <title>Reel Editor Studio — {session_id}</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background:#0d0f14; color:#f4f4f6; margin:0; padding:24px; }}
     .card {{ max-width:520px; margin:0 auto; background:#171a23; border-radius:16px; padding:24px; box-shadow:0 10px 30px rgba(0,0,0,.35); }}
     h1 {{ font-size:1.25rem; margin:0 0 8px; }}
+    h2 {{ font-size:1rem; margin:22px 0 10px; }}
     p {{ color:#a7b0c0; font-size:.92rem; line-height:1.45; }}
     label {{ display:block; margin:16px 0 6px; font-weight:600; font-size:.9rem; }}
-    input[type=file] {{ width:100%; padding:10px; background:#0f1219; border:1px dashed #3a4256; border-radius:10px; color:#d8deea; }}
-    .btn {{ display:block; width:100%; margin-top:18px; padding:13px; border:0; border-radius:10px; background:#6366f1; color:#fff; font-weight:600; font-size:1rem; cursor:pointer; text-align:center; text-decoration:none; box-sizing:border-box; }}
-    .btn.dl {{ background:#10b981; margin-top:10px; }}
+    input[type=file] {{ width:100%; padding:10px; background:#0f1219; border:1px dashed #3a4256; border-radius:10px; color:#d8deea; box-sizing:border-box; }}
+    .btn {{ display:block; width:100%; margin-top:16px; padding:13px; border:0; border-radius:10px; background:#6366f1; color:#fff; font-weight:600; font-size:1rem; cursor:pointer; text-align:center; text-decoration:none; box-sizing:border-box; }}
+    .btn.dl {{ background:#10b981; margin-top:8px; margin-bottom:18px; }}
+    .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:.8rem; font-weight:600; background:#232838; color:#93c5fd; margin-top:12px; }}
+    .badge.done {{ background:#064e3b; color:#6ee7b7; }}
+    .badge.error {{ background:#7f1d1d; color:#fca5a5; }}
+    video, img.strip {{ width:100%; border-radius:12px; background:#000; margin-top:8px; }}
     #msg {{ margin-top:14px; font-size:.9rem; color:#93c5fd; }}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Upload Reference Reel &amp; Your Media</h1>
-    <p>Session <code>{session_id}</code>. Upload 1 reference reel and your photos/videos, then tell your AI assistant <b>"Uploaded"</b>.</p>
+    <p>Session <code>{session_id}</code>. Upload 1 reference reel and your photos/videos, then tell Claude <b>"Uploaded"</b>. Keep this page open — your reels will appear &amp; play live here as soon as they finish!</p>
     <form id="f">
       <label>1. Reference Reel (.mp4 / .mov)</label>
       <input type="file" name="reference" accept="video/*"/>
@@ -806,22 +931,57 @@ def mobile_upload_page(session_id: str) -> str:
       <input type="file" name="audio" accept="audio/*"/>
       <label>3. Your Photos &amp; Videos (multiple)</label>
       <input type="file" name="media" accept="image/*,video/*" multiple/>
-      <label>4. Editing Style Notes — optional (e.g. "warm golden mood, smooth crossfade")</label>
+      <label>4. Editing Style Notes — optional (e.g. "warm golden mood, keep original colors")</label>
       <input type="text" name="prompt" placeholder="Optional mood, pacing, or transition instructions" style="width:100%;padding:10px;background:#0f1219;border:1px solid #3a4256;border-radius:10px;color:#d8deea;box-sizing:border-box;"/>
       <button class="btn" type="submit">Upload to Session</button>
     </form>
     <div id="msg"></div>
-    {f'<h2 style="font-size:1rem;margin-top:24px;">Ready Downloads</h2>{dl_html}' if dl_html else ''}
+    <div id="live-status"></div>
+    <div id="live-outputs"></div>
   </div>
   <script>
+    const sid = '{session_id}';
+    let lastKey = '';
     document.getElementById('f').addEventListener('submit', async (e) => {{
       e.preventDefault();
       const msg = document.getElementById('msg');
       msg.textContent = 'Uploading... please wait';
-      const res = await fetch('/api/sessions/{session_id}/upload', {{ method:'POST', body: new FormData(e.target) }});
+      const res = await fetch(`/api/sessions/${{sid}}/upload`, {{ method:'POST', body: new FormData(e.target) }});
       const data = await res.json();
-      msg.textContent = res.ok ? 'Uploaded! ' + JSON.stringify(data) : 'Error: ' + (data.detail || res.status);
+      msg.textContent = res.ok ? 'Uploaded! Tell Claude "Uploaded" to start editing.' : 'Error: ' + (data.detail || res.status);
+      pollStatus();
     }});
+
+    async function pollStatus() {{
+      try {{
+        const res = await fetch(`/api/sessions/${{sid}}/status`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const stDiv = document.getElementById('live-status');
+        const latest = data.jobs && data.jobs.length ? data.jobs[data.jobs.length - 1] : null;
+        if (latest) {{
+          const cls = latest.status === 'done' ? 'done' : (latest.status === 'error' ? 'error' : '');
+          stDiv.innerHTML = `<span class="badge ${{cls}}">Render: ${{latest.status}}${{latest.error ? ' — ' + latest.error : ''}}</span>`;
+        }}
+        const outKey = JSON.stringify(data.outputs || []);
+        if (outKey !== lastKey) {{
+          lastKey = outKey;
+          const outDiv = document.getElementById('live-outputs');
+          if (!data.outputs || !data.outputs.length) {{ outDiv.innerHTML = ''; return; }}
+          let html = '<h2>Live Preview &amp; Downloads</h2>';
+          for (const item of data.outputs) {{
+            if (item.type === 'video') {{
+              html += `<div><div style="font-size:.88rem;color:#cbd5e1;margin-top:8px;">${{item.name}}</div><video controls playsinline preload="metadata" src="${{item.url}}"></video><a class="btn dl" href="${{item.url}}" download="${{item.name}}">Download ${{item.name}}</a></div>`;
+            }} else {{
+              html += `<div><div style="font-size:.88rem;color:#cbd5e1;margin-top:8px;">${{item.name}}</div><img class="strip" src="${{item.url}}" alt="${{item.name}}"/><a class="btn dl" href="${{item.url}}" download="${{item.name}}">Download ${{item.name}}</a></div>`;
+            }}
+          }}
+          outDiv.innerHTML = html;
+        }}
+      }} catch (_) {{}}
+    }}
+    pollStatus();
+    setInterval(pollStatus, 3000);
   </script>
 </body>
 </html>"""
