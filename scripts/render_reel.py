@@ -167,7 +167,7 @@ def render_slot(
                 "-vf",
                 vf,
                 "-threads",
-                "2",
+                "1",
                 "-an",
                 "-c:v",
                 "libx264",
@@ -177,6 +177,8 @@ def render_slot(
                 "4.0",
                 "-preset",
                 "veryfast",
+                "-x264-params",
+                "rc-lookahead=10:ref=1",
                 "-crf",
                 "17",
                 "-pix_fmt",
@@ -201,14 +203,14 @@ def render_slot(
             f"[0:v]split=2[bg][fg];"
             f"[bg]scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=increase,"
             f"crop={TARGET_W}:{TARGET_H},boxblur=24:2[bgb];"
-            f"[fg]scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=decrease:flags=lanczos[fgs];"
+            f"[fg]scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=decrease:flags=bilinear[fgs];"
             f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1"
         )
     else:
         c = framing["crop"]
         frame_graph = (
             f"[0:v]crop={c['w']}:{c['h']}:{c['x']}:{c['y']},"
-            f"scale={TARGET_W}:{TARGET_H}:flags=lanczos,setsar=1"
+            f"scale={TARGET_W}:{TARGET_H}:flags=bilinear,setsar=1"
         )
 
     post_filters: list[str] = []
@@ -250,7 +252,7 @@ def render_slot(
             "-map",
             "[vout]",
             "-threads",
-            "2",
+            "1",
             "-an",
             "-c:v",
             "libx264",
@@ -260,6 +262,8 @@ def render_slot(
             "4.0",
             "-preset",
             "veryfast",
+            "-x264-params",
+            "rc-lookahead=10:ref=1",
             "-crf",
             "17",
             "-pix_fmt",

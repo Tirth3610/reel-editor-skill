@@ -54,6 +54,7 @@ ALLOWED_DOWNLOADS = {"reel-exact.mp4", "reel-aesthetic-pro.mp4", "comparison_str
 
 RENDER_SEMAPHORE = asyncio.Semaphore(MAX_RENDER_CONCURRENCY)
 JOBS: dict[str, dict[str, Any]] = {}
+ACTIVE_TASKS: set[str] = set()
 
 
 def _session_dir(session_id: str) -> Path:
@@ -600,22 +601,26 @@ def set_custom_timeline(
 
 
 async def _render_worker(job_id: str, sdir: Path, variant: str) -> None:
+    ACTIVE_TASKS.add(job_id)
     job = _load_job(job_id) or {"job_id": job_id, "session_id": sdir.name, "downloads": {}}
     job["status"] = "running"
     _save_job(sdir, job)
     try:
         async with RENDER_SEMAPHORE:
-            out = await _run_script(
-                "render_reel.py",
-                [
-                    "--plan",
-                    str(sdir / "work" / "edit_plan.json"),
-                    "--out-dir",
-                    str(sdir / "output"),
-                    "--variant",
-                    variant,
-                ],
-                cwd=REPO_ROOT,
+            out = await asyncio.wait_for(
+                _run_script(
+                    "render_reel.py",
+                    [
+                        "--plan",
+                        str(sdir / "work" / "edit_plan.json"),
+                        "--out-dir",
+                        str(sdir / "output"),
+                        "--variant",
+                        variant,
+                    ],
+                    cwd=REPO_ROOT,
+                ),
+                timeout=900.0,
             )
         sid = sdir.name
         downloads = {}
@@ -629,8 +634,10 @@ async def _render_worker(job_id: str, sdir: Path, variant: str) -> None:
     except Exception as exc:
         print(f"[_render_worker] ERROR: {exc}", file=sys.stderr, flush=True)
         job["status"] = "error"
-        job["error"] = str(exc)
+        job["error"] = str(exc) if str(exc) else "Render timed out or failed."
         _save_job(sdir, job)
+    finally:
+        ACTIVE_TASKS.discard(job_id)
 
 
 @mcp.tool()
@@ -644,6 +651,7 @@ async def start_render(session_id: str, variant: str = "both") -> dict[str, Any]
             raise FileNotFoundError("edit_plan.json not found; run plan_edit first.")
         job_id = uuid.uuid4().hex[:10]
         job = {"ok": True, "job_id": job_id, "session_id": session_id, "status": "queued", "downloads": {}}
+        ACTIVE_TASKS.add(job_id)
         _save_job(sdir, job)
         asyncio.create_task(_render_worker(job_id, sdir, variant))
         return {"ok": True, "job_id": job_id, "session_id": session_id, "status": "queued"}
@@ -658,6 +666,13 @@ def get_job_status(job_id: str) -> dict[str, Any]:
     job = _load_job(job_id)
     if not job:
         return {"ok": False, "status": "unknown", "error": f"Job {job_id} not found (server may have restarted)."}
+    if job.get("status") in ("queued", "running") and job_id not in ACTIVE_TASKS:
+        job["ok"] = False
+        job["status"] = "error"
+        job["error"] = "Render worker was interrupted by server restart (likely 512MB RAM OOM on free tier). Retry with variant='exact' first."
+        sdir = DATA_DIR / str(job.get("session_id", ""))
+        if sdir.exists():
+            _save_job(sdir, job)
     return job
 
 
