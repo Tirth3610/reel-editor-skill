@@ -168,8 +168,9 @@ Always use your own visual intelligence — never run on autopilot:
 2. Once uploaded, call analyze_reference(session_id) and analyze_media(session_id). Visually inspect ALL returned keyframe thumbnails, ALL user media thumbnails, and each video's highlight_windows.
 3. Think slot-by-slot (hook -> buildup -> climax -> outro): decide which user photo/video fits each slot best, which exact source_start_s highlight moment to use (never repeat the same moment), whether to split/reorder/merge slots, whether to keep original colors (if the user asks not to change colors), and what captions/font/colors match the reference.
 4. Call plan_edit(...) as a starting draft, then actively customize it using set_custom_timeline(...) (for full timeline/order/split/duration control) or patch_plan(...) (for per-slot timestamps, media, transitions, colors, and captions).
-5. Render 'exact' first via start_render(session_id, variant='exact'), poll get_job_status, then call compare_reels to visually inspect comparison_strip.jpg. If anything is off, patch and re-render 'exact'.
-6. Finally, craft and render 'aesthetic_pro' (elevated pro-editor polish while preserving faces/bodies and 1080x1920 IG/TikTok/Shorts safe margins)."""
+5. ALWAYS render 'exact' FIRST via start_render(session_id, variant='exact') — never pass variant='both' upfront. Poll get_job_status until reel-exact.mp4 is ready and share its download link immediately.
+6. Call compare_reels(session_id, candidate='exact') to visually inspect comparison_strip.jpg and verify passed=True. If anything looks off or passed=False, call patch_plan / set_custom_timeline and re-render 'exact'.
+7. ONLY AFTER 'exact' passes critique, craft and render 'aesthetic_pro' via start_render(session_id, variant='aesthetic_pro') (elevated pro-editor polish while preserving faces/bodies and 1080x1920 IG/TikTok/Shorts safe margins)."""
 
 mcp = MCPServer("reel-editor", instructions=CREATIVE_DIRECTOR_INSTRUCTIONS)
 
@@ -647,8 +648,8 @@ async def _render_worker(job_id: str, sdir: Path, variant: str) -> None:
 
 
 @mcp.tool()
-async def start_render(session_id: str, variant: str = "both") -> dict[str, Any]:
-    """Start background rendering of reel-exact.mp4 and/or reel-aesthetic-pro.mp4 (returns job_id)."""
+async def start_render(session_id: str, variant: str = "exact") -> dict[str, Any]:
+    """Start background rendering of 'exact' (recommended first), 'aesthetic_pro' (after exact passes critique), or 'both' (returns job_id)."""
     try:
         if variant not in ("both", "exact", "aesthetic_pro"):
             raise ValueError("variant must be one of: both, exact, aesthetic_pro")
